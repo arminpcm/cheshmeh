@@ -24,6 +24,11 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [look, setLook] = useState("");
   const [defaultLook, setDefaultLook] = useState("");
+  const [polish, setPolish] = useState(true);
+  const [polishInfo, setPolishInfo] = useState<{ configured: boolean; defaultPrompt: string; models: { id: string; label: string }[]; defaultModel: string } | null>(null);
+  const [polishModel, setPolishModel] = useState("");
+  const [polishPrompt, setPolishPrompt] = useState("");
+  const [previews, setPreviews] = useState<Record<string, { lowpoly?: string; polished?: string; busy?: boolean; error?: string }>>({});
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -32,8 +37,12 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   }, [id]);
   useEffect(() => {
     load();
-    api<{ providers: ProviderInfo[]; settings: Record<string, string>; defaultLook: string }>("/api/settings").then((s) => {
+    api<{ providers: ProviderInfo[]; settings: Record<string, string>; defaultLook: string; polish: { configured: boolean; defaultPrompt: string; models: { id: string; label: string }[]; defaultModel: string } }>("/api/settings").then((s) => {
       setProviders(s.providers);
+      setPolishInfo(s.polish);
+      setPolishModel(s.settings["video.polishModel"] ?? s.polish.defaultModel);
+      setPolishPrompt(s.settings["video.polishPrompt"] ?? s.polish.defaultPrompt);
+      if (s.settings["video.polish"] === "0") setPolish(false);
       setDefaultLook(s.defaultLook);
       setLook(s.settings["video.look"] ?? s.defaultLook);
       const d = s.settings["video.provider"];
@@ -55,9 +64,17 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
 
   async function start(type: "long" | "short") {
     setBusy(true);
-    await api("/api/settings", { method: "POST", json: { "video.provider": provider, "video.look": look } });
-    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type, provider, model, shortSeconds, keyframeMode: kfMode, captions: type === "short" ? captions : false, shotIds: targetShots.map((s) => s.id), look } });
+    await api("/api/settings", { method: "POST", json: { "video.provider": provider, "video.look": look, "video.polish": polish ? "1" : "0", "video.polishModel": polishModel, "video.polishPrompt": polishPrompt } });
+    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type, provider, model, shortSeconds, keyframeMode: kfMode, captions: type === "short" ? captions : false, shotIds: targetShots.map((s) => s.id), look, polish, polishModel, polishPrompt } });
     await load(); setBusy(false);
+  }
+  async function preview(shotId: string) {
+    setPreviews((p) => ({ ...p, [shotId]: { busy: true } }));
+    await api("/api/settings", { method: "POST", json: { "video.polishModel": polishModel, "video.polishPrompt": polishPrompt } });
+    try {
+      const r = await api<{ lowpoly: string; polished: string }>(`/api/shots/${shotId}/polish`, { method: "POST", json: { model: polishModel, prompt: polishPrompt, aspect: mode === "short" ? "9:16" : concept?.aspect } });
+      setPreviews((p) => ({ ...p, [shotId]: r }));
+    } catch (e) { setPreviews((p) => ({ ...p, [shotId]: { error: (e as Error).message } })); }
   }
   async function cancelAll() {
     if (!confirm(`Cancel all ${activeJobs} queued/running generations?`)) return;
@@ -115,6 +132,30 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
               <Label>Keyframe use</Label>
               <Tabs value={kfMode} onChange={setKfMode} items={[{ id: "via-mid", label: "start→mid→end" }, { id: "first-last", label: "start→end" }]} />
               <p className="mt-1 text-[11px] text-ink-400">{kfMode === "via-mid" ? (model.startsWith("kling/v4") ? "One clip per shot with the mid keyframe passed in between (shorts get 3 in-between keyframes)." : "Two clips per shot (start→mid, mid→end) so all three keyframes guide motion.") : "One clip per shot from start to end (split further only if longer than the model allows)."}</p>
+            </div>
+          )}
+          {provider !== "local-animatic" && (
+            <div className="rounded-md border border-reel/30 bg-reel/5 p-2.5">
+              <label className="flex items-start gap-2 text-xs">
+                <input type="checkbox" checked={polish} onChange={(e) => setPolish(e.target.checked)} className="mt-0.5 accent-[#f5b841]" />
+                <span><b className="text-ink-100">Polish keyframes into 3D stills first</b> <span className="text-ink-400">(recommended)</span><br />
+                  <span className="text-ink-400">Video models use keyframes as the literal frames, so the blocky sketch is redrawn as finished 3D before animating. ~$0.02/frame on fal.{polishInfo && !polishInfo.configured && " Needs FAL_KEY."}</span></span>
+              </label>
+              {polish && (
+                <div className="mt-2 space-y-2">
+                  <Select value={polishModel} onChange={(e) => setPolishModel(e.target.value)} className="h-8 w-full text-xs">
+                    {polishInfo?.models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                    {polishModel && !polishInfo?.models.some((m) => m.id === polishModel) && <option value={polishModel}>{polishModel}</option>}
+                  </Select>
+                  <details>
+                    <summary className="cursor-pointer text-[11px] text-ink-300">Polish instructions</summary>
+                    <textarea value={polishPrompt} onChange={(e) => setPolishPrompt(e.target.value)} rows={8}
+                      className="mt-1 w-full resize-y rounded-md border border-ink-700 bg-ink-900 px-2.5 py-2 text-[11px] leading-relaxed outline-none focus:border-cue/60" />
+                    {polishInfo && polishPrompt !== polishInfo.defaultPrompt && <button onClick={() => setPolishPrompt(polishInfo.defaultPrompt)} className="text-[11px] text-ink-400 hover:text-ink-100">↺ reset</button>}
+                  </details>
+                  <p className="text-[11px] text-ink-400">Tip: use <b className="text-ink-300">Preview 3D</b> on a few shots below before generating videos.</p>
+                </div>
+              )}
             </div>
           )}
           <div>
@@ -186,8 +227,20 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
                         <div className="min-w-0">
                           <p className="font-mono text-[11px] text-ink-400">#{i + 1} · {s.duration_seconds}s {s.status === "final" ? <Badge tone="final">final</Badge> : null}</p>
                           <p className="line-clamp-3 text-[11px] text-ink-300">{s.narrative}</p>
+                          {provider !== "local-animatic" && polish && (
+                            <button disabled={previews[s.id]?.busy} onClick={() => preview(s.id)} className="mt-1 text-[11px] text-reel hover:underline disabled:opacity-50">
+                              {previews[s.id]?.busy ? "polishing…" : previews[s.id]?.polished ? "↻ Preview 3D again" : "✦ Preview 3D"}
+                            </button>
+                          )}
                         </div>
                       </div>
+                      {previews[s.id]?.error && <p className="mt-1 text-[11px] text-red-300">{previews[s.id]?.error}</p>}
+                      {previews[s.id]?.polished && (
+                        <div className="mt-2 grid grid-cols-2 gap-1">
+                          <a href={previews[s.id]!.lowpoly} target="_blank"><img src={previews[s.id]!.lowpoly} alt="blockout" className="rounded opacity-70" /></a>
+                          <a href={previews[s.id]!.polished} target="_blank"><img src={previews[s.id]!.polished} alt="3D" className="rounded ring-1 ring-reel/50" /></a>
+                        </div>
+                      )}
                     </td>
                     {(["long_segment", "short"] as const).map((type) => {
                       const j = latest(s.id, type);
@@ -200,6 +253,8 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
                                 <span className="truncate text-[11px] text-ink-400">{j.provider} · {j.model}</span>
                               </div>
                               {(j.status === "running" || j.status === "queued") && <div className="h-1 overflow-hidden rounded bg-ink-700"><div className="h-full bg-cue transition-all" style={{ width: `${j.progress * 100}%` }} /></div>}
+                              {(() => { const f: string[] = JSON.parse(j.generation_params || "{}").frames ?? []; return f.length > 0 && !j.video_url ? (
+                                <div className="flex gap-1">{f.slice(0, 4).map((u) => <a key={u} href={u} target="_blank"><img src={u} alt="" className="h-10 rounded" /></a>)}</div>) : null; })()}
                               {j.video_url && <video src={j.video_url} controls preload="metadata" className={cn("rounded bg-black", type === "short" ? "h-48" : "w-full max-w-xs")} />}
                               <div className="flex flex-wrap gap-3 text-[11px]">
                                 {j.video_url && <a href={j.video_url} download className="text-cue hover:underline">Download</a>}

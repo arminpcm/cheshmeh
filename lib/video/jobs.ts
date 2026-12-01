@@ -8,6 +8,7 @@ import { settings } from "../db";
 import { shortScript } from "../ai/tasks";
 import { concat, writeJson } from "./ffmpeg";
 import { getProvider, type ClipRequest, type FrameRef } from "./providers";
+import { polishConfigured, polishFrame } from "./stylize";
 
 export interface GenOptions {
   type: "long" | "short";
@@ -18,15 +19,17 @@ export interface GenOptions {
   captions?: boolean;
   shotIds?: string[];
   look?: string;                // render-style direction appended to every prompt
+  polish?: boolean;             // turn low-poly keyframes into finished 3D stills before video generation (default on)
+  polishModel?: string;         // fal image-edit model id
+  polishPrompt?: string;        // override the polish instructions
 }
 
 export const DEFAULT_LOOK =
-  "Render as a polished, high-end 3D animated film: fully dimensional characters and sets with real depth, soft global illumination, " +
-  "gentle shadows and ambient occlusion, subtle textures and materials (painted wood, brushed metal, soft fabric, wet rock), " +
-  "volumetric light and atmospheric depth, smooth natural character animation and expressive faces, cinematic camera with depth of field. " +
-  "Stylized and friendly (family animated feature look), NOT photoreal live action. " +
-  "The input keyframes are rough low-poly blocking/layout guides only: match their composition, staging, character placement, colors and camera, " +
-  "but do NOT reproduce the flat low-poly, faceted, untextured look — upgrade everything to rich, rounded, detailed 3D.";
+  "Look: a polished, high-end 3D animated feature film — fully dimensional characters and sets with real depth, soft global illumination, " +
+  "gentle shadows, textured materials, volumetric light, smooth natural character animation and expressive faces, cinematic camera with depth of field. " +
+  "Stylized and family-friendly, NOT photoreal live action. " +
+  "The keyframes come from a rough blocky sketch of the scene: use them only for WHERE things are (layout, camera, positions, motion path, colors). " +
+  "Never reproduce a blocky, faceted, low-poly or untextured look — every object must read as a finished, detailed 3D object.";
 
 type Task = () => Promise<void>;
 const g = globalThis as unknown as { __vidQ?: { running: number; q: Task[]; aborts: Map<string, AbortController> } };
@@ -120,21 +123,52 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
     // models that accept middle frames get in-between keyframes instead (1 per ~8 s of clip)
     const midCount = maxMid > 0 && (opts.keyframeMode ?? "via-mid") === "via-mid" ? Math.min(maxMid, Math.max(1, Math.round(seconds / n / 8))) : 0;
 
-    const reqs: ClipRequest[] = [];
+    // Keyframes are deduplicated by time so a frame shared by two clips (end of one = start of the next) is identical.
+    const isLocal = provider.id === "local-animatic";
+    const frames = new Map<string, FrameRef>();
+    const frameAt = async (t: number) => {
+      const key = t.toFixed(4);
+      if (!frames.has(key)) frames.set(key, await renderFrame(shot.compact_code, t, aspect, `${dir}/kf-${key}.png`));
+      return key;
+    };
+    const plan: { t0: number; t1: number; first?: string; last?: string; mids: string[] }[] = [];
     for (let i = 0; i < n; i++) {
       const t0 = i / n, t1 = (i + 1) / n;
-      const first = provider.id === "local-animatic" ? { url: "", path: "" } : await renderFrame(shot.compact_code, t0, aspect, `${dir}/kf-${i}-a.png`);
-      const last = provider.id !== "local-animatic" && useLast ? await renderFrame(shot.compact_code, t1, aspect, `${dir}/kf-${i}-b.png`) : undefined;
-      const mids: FrameRef[] = [];
-      for (let k = 1; k <= midCount; k++) mids.push(await renderFrame(shot.compact_code, t0 + ((t1 - t0) * k) / (midCount + 1), aspect, `${dir}/kf-${i}-m${k}.png`));
-      reqs.push({
-        prompt: n > 1 ? `${prompt} (part ${i + 1} of ${n})` : prompt, first, last, mids: mids.length ? mids : undefined, seconds: seconds / n, aspect,
-        model: job.model, outPath: absPath(`${dir}/seg-${i}.mp4`), code: shot.compact_code, t0, t1, caption: captionText,
-      });
+      const mids: string[] = [];
+      if (!isLocal) for (let k = 1; k <= midCount; k++) mids.push(await frameAt(t0 + ((t1 - t0) * k) / (midCount + 1)));
+      plan.push({ t0, t1, first: isLocal ? undefined : await frameAt(t0), last: !isLocal && useLast ? await frameAt(t1) : undefined, mids });
+    }
+
+    // Polish pass: low-poly blockout → finished 3D stills (only when we'll actually call a real video model).
+    const willRun = !isLocal && provider.configured();
+    const doPolish = willRun && (opts.polish ?? true) && polishConfigured();
+    if (doPolish) {
+      const keys = [...frames.keys()].sort((a, b) => Number(a) - Number(b));
+      let anchor: FrameRef | undefined;
+      for (let k = 0; k < keys.length; k++) {
+        if (signal.aborted) return;
+        videos.update(jobId, { progress: 0.03 + (0.12 * k) / keys.length });
+        const polished = await polishFrame({
+          frame: frames.get(keys[k])!, refs: anchor ? [anchor] : [], scene: `${shot.narrative}${concept.style ? ` Style: ${concept.style}.` : ""}`,
+          instructions: opts.polishPrompt, model: opts.polishModel, outRel: `${dir}/kf-${keys[k]}-3d.png`, signal,
+        });
+        frames.set(keys[k], polished);
+        anchor ??= polished;
+      }
+    }
+    const F = (k?: string) => (k ? frames.get(k)! : undefined);
+    const reqs: ClipRequest[] = plan.map((p, i) => ({
+      prompt: n > 1 ? `${prompt} (part ${i + 1} of ${n})` : prompt,
+      first: F(p.first) ?? { url: "", path: "" }, last: F(p.last), mids: p.mids.length ? p.mids.map((m) => F(m)!) : undefined,
+      seconds: seconds / n, aspect, model: job.model, outPath: absPath(`${dir}/seg-${i}.mp4`), code: shot.compact_code, t0: p.t0, t1: p.t1, caption: captionText,
+    }));
+    if (!isLocal) {
+      const params = JSON.parse(videos.get(jobId)?.generation_params || "{}");
+      videos.update(jobId, { generation_params: JSON.stringify({ ...params, frames: [...frames.entries()].sort((a, b) => Number(a[0]) - Number(b[0])).map(([, f]) => f.url), polished: doPolish }) });
     }
     const manifest = {
       provider: provider.id, model: job.model, type: job.type, shot: { id: shot.id, ord: shot.ord, narrative: shot.narrative },
-      seconds, aspect, prompt, segments: reqs.map((r) => ({ t0: r.t0, t1: r.t1, first: r.first.url || undefined, mids: r.mids?.map((m) => m.url), last: r.last?.url, request: provider.describe(r) })),
+      seconds, aspect, prompt, polished: doPolish, segments: reqs.map((r) => ({ t0: r.t0, t1: r.t1, first: r.first.url || undefined, mids: r.mids?.map((m) => m.url), last: r.last?.url, request: provider.describe(r) })),
     };
     writeJson(absPath(`${dir}/request.json`), manifest);
     const requestUrl = mediaUrl(`${dir}/request.json`);

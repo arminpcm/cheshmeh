@@ -3,6 +3,7 @@ import { settings } from "@/lib/db";
 import { BACKENDS, activeBackend } from "@/lib/ai/backends";
 import { PROVIDERS } from "@/lib/video/providers";
 import { DEFAULT_LOOK } from "@/lib/video/jobs";
+import { DEFAULT_POLISH_PROMPT, IMAGE_MODELS, DEFAULT_IMAGE_MODEL, polishConfigured } from "@/lib/video/stylize";
 
 export async function GET() {
   const backends = await Promise.all(BACKENDS.map(async (b) => ({ id: b.id, name: b.name, ...(await b.available()) })));
@@ -11,6 +12,7 @@ export async function GET() {
     backends,
     active: (await activeBackend()).id,
     defaultLook: DEFAULT_LOOK,
+    polish: { configured: polishConfigured(), defaultPrompt: DEFAULT_POLISH_PROMPT, models: IMAGE_MODELS, defaultModel: DEFAULT_IMAGE_MODEL },
     providers: PROVIDERS.map((p) => ({ id: p.id, name: p.name, blurb: p.blurb, env: p.env, configured: p.configured(), models: p.models })),
   });
 }

@@ -37,6 +37,7 @@ npm run dev          # http://localhost:3000
    * **Regenerate keyframes** renders the start/mid/end PNGs on the server. **Mark shot final** marks the shot
      done; the header shows *X / Y final*.
 3. **Generate:** pick a provider and model.
+   * **Polish keyframes (default on):** video models use keyframes as the literal frames, so each blocky keyframe is first redrawn as a finished 3D still by an image-edit model on fal (FLUX 3 Edit, ~$0.02/frame). The start frame is the style anchor for the shot's other frames. Use **✦ Preview 3D** on a shot to check the look before generating video.
    * **Long:** one segment per shot. With "start→mid→end" each shot becomes two clips (start→mid,
      mid→end), so all three keyframes guide the motion. Then **Stitch** concatenates the shots in order.
    * **Shorts:** each shot becomes a standalone 9:16 clip (default 25s, adjustable). Claude condenses the

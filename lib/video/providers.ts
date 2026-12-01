@@ -38,16 +38,16 @@ export interface VideoProvider {
   generate(req: ClipRequest, progress: (p: number) => void, signal?: AbortSignal): Promise<ClipResult>;
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const dataUri = (f: FrameRef) => `data:image/png;base64,${readFileSync(f.path).toString("base64")}`;
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+export const dataUri = (f: FrameRef) => `data:image/png;base64,${readFileSync(f.path).toString("base64")}`;
 function snap(durations: number[], s: number) { return durations.reduce((a, b) => (Math.abs(b - s) < Math.abs(a - s) ? b : a)); }
-async function download(url: string, out: string, headers: Record<string, string> = {}) {
+export async function download(url: string, out: string, headers: Record<string, string> = {}) {
   const r = await fetch(url, { headers, redirect: "follow" });
   if (!r.ok) throw new Error(`download failed ${r.status}`);
   mkdirSync(path.dirname(out), { recursive: true });
   writeFileSync(out, Buffer.from(await r.arrayBuffer()));
 }
-async function poll<T>(fn: () => Promise<T | null>, progress: (p: number) => void, signal?: AbortSignal, maxMin = 20): Promise<T> {
+export async function poll<T>(fn: () => Promise<T | null>, progress: (p: number) => void, signal?: AbortSignal, maxMin = 20): Promise<T> {
   const start = Date.now();
   while (Date.now() - start < maxMin * 60_000) {
     if (signal?.aborted) throw new Error("cancelled");
@@ -271,7 +271,7 @@ export const fal: VideoProvider = {
       if (r.last) body.tail_image_url = dataUri(r.last);
     }
     const headers = { Authorization: `Key ${process.env.FAL_KEY}`, "Content-Type": "application/json" };
-    const res = await fetch(`https://queue.fal.run/${r.model}`, { method: "POST", headers, body: JSON.stringify(body), signal });
+    const res = await fetch(`${process.env.FAL_QUEUE_URL || "https://queue.fal.run"}/${r.model}`, { method: "POST", headers, body: JSON.stringify(body), signal });
     const sub = await res.json();
     if (!res.ok) throw new Error(`fal ${res.status}: ${JSON.stringify(sub).slice(0, 300)}`);
     // best-effort: also cancel on fal's side so cancelled jobs stop billing
