@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { settings } from "@/lib/db";
 import { BACKENDS, activeBackend } from "@/lib/ai/backends";
 import { PROVIDERS } from "@/lib/video/providers";
+import { DEFAULT_LOOK } from "@/lib/video/jobs";
 
 export async function GET() {
   const backends = await Promise.all(BACKENDS.map(async (b) => ({ id: b.id, name: b.name, ...(await b.available()) })));
@@ -9,6 +10,7 @@ export async function GET() {
     settings: settings.all(),
     backends,
     active: (await activeBackend()).id,
+    defaultLook: DEFAULT_LOOK,
     providers: PROVIDERS.map((p) => ({ id: p.id, name: p.name, blurb: p.blurb, env: p.env, configured: p.configured(), models: p.models })),
   });
 }

@@ -74,7 +74,7 @@ export const localAnimatic: VideoProvider = {
   supportsLastFrame: () => true,
   configured: () => true,
   describe: (r) => ({ renderer: "lowpoly-canvas", seconds: r.seconds, aspect: r.aspect, t0: r.t0, t1: r.t1 }),
-  async generate(r, progress) {
+  async generate(r, progress, signal) {
     const fps = r.model === "24fps" ? 24 : 12;
     const [w, h] = r.aspect === "9:16" ? [540, 960] : [960, 540];
     const n = Math.max(2, Math.round(r.seconds * fps));
@@ -82,6 +82,9 @@ export const localAnimatic: VideoProvider = {
       const canvas = createCanvas(w, h);
       const ctx = canvas.getContext("2d");
       for (let i = 0; i < n; i++) {
+        if (signal?.aborted) throw new Error("cancelled");
+        // yield to the event loop so the web server stays responsive (and can receive a cancel)
+        await new Promise((res) => setImmediate(res));
         const t = r.t0 + ((r.t1 - r.t0) * i) / (n - 1);
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         renderScene(ctx as any, r.code, t, w, h);
@@ -142,6 +145,7 @@ export const runway: VideoProvider = {
     const res = await fetch("https://api.dev.runwayml.com/v1/image_to_video", { method: "POST", headers, body: JSON.stringify(body.body), signal });
     const j = await res.json();
     if (!res.ok) throw new Error(`Runway ${res.status}: ${JSON.stringify(j).slice(0, 300)}`);
+    signal?.addEventListener("abort", () => { fetch(`https://api.dev.runwayml.com/v1/tasks/${j.id}`, { method: "DELETE", headers }).catch(() => {}); });
     const task = await poll(async () => {
       const t = await (await fetch(`https://api.dev.runwayml.com/v1/tasks/${j.id}`, { headers, signal })).json();
       if (t.status === "FAILED") throw new Error(`Runway failed: ${t.failure ?? "unknown"}`);
@@ -270,6 +274,8 @@ export const fal: VideoProvider = {
     const res = await fetch(`https://queue.fal.run/${r.model}`, { method: "POST", headers, body: JSON.stringify(body), signal });
     const sub = await res.json();
     if (!res.ok) throw new Error(`fal ${res.status}: ${JSON.stringify(sub).slice(0, 300)}`);
+    // best-effort: also cancel on fal's side so cancelled jobs stop billing
+    signal?.addEventListener("abort", () => { if (sub.cancel_url) fetch(sub.cancel_url, { method: "PUT", headers }).catch(() => {}); });
     // use status_url / response_url exactly as returned (rebuilding them from the model path returns 405)
     await poll(async () => {
       const s = await (await fetch(sub.status_url, { headers, signal })).json();

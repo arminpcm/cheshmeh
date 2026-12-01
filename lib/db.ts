@@ -74,7 +74,7 @@ export interface ShotVersion { id: string; shot_id: string; label: string; narra
 export interface GeneratedVideo {
   id: string; concept_id: string; shot_id: string | null; type: "long_segment" | "short" | "long_stitched";
   provider: string; model: string; video_url: string | null; request_url: string | null; generation_params: string;
-  status: "queued" | "running" | "done" | "error" | "dry_run"; progress: number; error: string | null; batch_id: string | null;
+  status: "queued" | "running" | "done" | "error" | "dry_run" | "cancelled"; progress: number; error: string | null; batch_id: string | null;
   created_at: string; updated_at: string;
 }
 

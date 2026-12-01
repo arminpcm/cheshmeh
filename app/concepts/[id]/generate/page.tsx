@@ -6,7 +6,7 @@ import { api, Badge, Button, cn, Label, Select, Spinner, Tabs } from "@/componen
 
 interface ProviderInfo { id: string; name: string; blurb: string; env: string[]; configured: boolean; models: { id: string; label: string; lastFrame: boolean; durations: number[] }[] }
 
-const tone = (s: GeneratedVideo["status"]) => (s === "done" ? "final" : s === "error" ? "error" : s === "dry_run" ? "warn" : "working");
+const tone = (s: GeneratedVideo["status"]) => (s === "done" ? "final" : s === "error" ? "error" : s === "dry_run" ? "warn" : s === "cancelled" ? "neutral" : "working");
 
 export default function GeneratePage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
@@ -20,7 +20,10 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   const [shortSeconds, setShortSeconds] = useState(25);
   const [kfMode, setKfMode] = useState<"via-mid" | "first-last">("via-mid");
   const [captions, setCaptions] = useState(true);
-  const [onlyFinal, setOnlyFinal] = useState(false);
+  const [scope, setScope] = useState<"all" | "final" | "selected">("all");
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [look, setLook] = useState("");
+  const [defaultLook, setDefaultLook] = useState("");
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -29,8 +32,10 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   }, [id]);
   useEffect(() => {
     load();
-    api<{ providers: ProviderInfo[]; settings: Record<string, string> }>("/api/settings").then((s) => {
+    api<{ providers: ProviderInfo[]; settings: Record<string, string>; defaultLook: string }>("/api/settings").then((s) => {
       setProviders(s.providers);
+      setDefaultLook(s.defaultLook);
+      setLook(s.settings["video.look"] ?? s.defaultLook);
       const d = s.settings["video.provider"];
       if (d && s.providers.some((p) => p.id === d)) setProvider(d);
     });
@@ -41,13 +46,22 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   const prov = providers.find((p) => p.id === provider);
   useEffect(() => { if (prov) setModel(prov.models[0].id); }, [prov]);
   const finals = shots.filter((s) => s.status === "final");
-  const targetShots = onlyFinal ? finals : shots;
+  const targetShots = scope === "final" ? finals : scope === "selected" ? shots.filter((s) => picked.has(s.id)) : shots;
+  const activeJobs = jobs.filter((j) => j.status === "queued" || j.status === "running").length;
+  const toggle = (id: string) => { const n = new Set(picked); if (n.has(id)) n.delete(id); else n.add(id); setPicked(n); setScope(n.size ? "selected" : "all"); };
+  const pickWhere = (pred: (s: Shot) => boolean) => { const n = new Set(shots.filter(pred).map((s) => s.id)); setPicked(n); setScope(n.size ? "selected" : "all"); };
+  const typeKey = mode === "long" ? "long_segment" : "short";
+  const lastOf = (id: string) => jobs.find((j) => j.shot_id === id && j.type === typeKey);
 
   async function start(type: "long" | "short") {
     setBusy(true);
-    await api("/api/settings", { method: "POST", json: { "video.provider": provider } });
-    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type, provider, model, shortSeconds, keyframeMode: kfMode, captions: type === "short" ? captions : false, shotIds: targetShots.map((s) => s.id) } });
+    await api("/api/settings", { method: "POST", json: { "video.provider": provider, "video.look": look } });
+    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type, provider, model, shortSeconds, keyframeMode: kfMode, captions: type === "short" ? captions : false, shotIds: targetShots.map((s) => s.id), look } });
     await load(); setBusy(false);
+  }
+  async function cancelAll() {
+    if (!confirm(`Cancel all ${activeJobs} queued/running generations?`)) return;
+    setBusy(true); await api(`/api/concepts/${id}/generate`, { method: "DELETE" }); await load(); setBusy(false);
   }
   async function stitch() { setBusy(true); await api(`/api/concepts/${id}/stitch`, { method: "POST" }); await load(); setBusy(false); }
 
@@ -71,6 +85,12 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
       <div className="grid gap-6 lg:grid-cols-[340px_1fr]">
         {/* controls */}
         <div className="space-y-5 rounded-xl border border-ink-800 bg-ink-900 p-4">
+          {activeJobs > 0 && (
+            <div className="flex items-center gap-2 rounded-md border border-cue/30 bg-cue/5 p-2.5 text-xs">
+              <Spinner className="text-cue" /> <span className="flex-1">{activeJobs} generations queued/running</span>
+              <Button size="sm" variant="danger" disabled={busy} onClick={cancelAll}>Cancel all</Button>
+            </div>
+          )}
           <div>
             <Label>Video model</Label>
             <div className="space-y-1.5">
@@ -94,18 +114,31 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
             <div>
               <Label>Keyframe use</Label>
               <Tabs value={kfMode} onChange={setKfMode} items={[{ id: "via-mid", label: "start→mid→end" }, { id: "first-last", label: "start→end" }]} />
-              <p className="mt-1 text-[11px] text-ink-400">{kfMode === "via-mid" ? "Two clips per shot (start→mid, mid→end) so all three keyframes guide motion." : "One clip per shot (split further only if longer than the model allows)."}</p>
+              <p className="mt-1 text-[11px] text-ink-400">{kfMode === "via-mid" ? (model.startsWith("kling/v4") ? "One clip per shot with the mid keyframe passed in between (shorts get 3 in-between keyframes)." : "Two clips per shot (start→mid, mid→end) so all three keyframes guide motion.") : "One clip per shot from start to end (split further only if longer than the model allows)."}</p>
             </div>
           )}
           <div>
-            <Label>Shots</Label>
-            <Tabs value={onlyFinal ? "final" : "all"} onChange={(v) => setOnlyFinal(v === "final")} items={[{ id: "all", label: `All (${shots.length})` }, { id: "final", label: `Final only (${finals.length})` }]} />
+            <Label>Look (added to every prompt)</Label>
+            <textarea value={look} onChange={(e) => setLook(e.target.value)} rows={5}
+              className="w-full resize-y rounded-md border border-ink-700 bg-ink-900 px-2.5 py-2 text-xs leading-relaxed outline-none focus:border-cue/60" />
+            {look !== defaultLook && <button onClick={() => setLook(defaultLook)} className="mt-1 text-[11px] text-ink-400 hover:text-ink-100">↺ reset to default look</button>}
+          </div>
+          <div>
+            <Label hint={`${targetShots.length} shots`}>Shots to generate</Label>
+            <Tabs value={scope} onChange={(v) => setScope(v)} items={[{ id: "all", label: `All (${shots.length})` }, { id: "final", label: `Final (${finals.length})` }, { id: "selected", label: `Selected (${picked.size})` }]} />
+            <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-ink-400">
+              <span>Select:</span>
+              <button className="hover:text-ink-100" onClick={() => pickWhere(() => true)}>all</button>
+              <button className="hover:text-ink-100" onClick={() => pickWhere(() => false)}>none</button>
+              <button className="hover:text-ink-100" onClick={() => pickWhere((s) => { const j = lastOf(s.id); return !!j && ["error", "cancelled", "dry_run"].includes(j.status); })}>failed / cancelled</button>
+              <button className="hover:text-ink-100" onClick={() => pickWhere((s) => lastOf(s.id)?.status !== "done")}>not done ({mode})</button>
+            </div>
           </div>
           <Tabs value={mode} onChange={setMode} items={[{ id: "long", label: "Long version" }, { id: "short", label: "Shorts" }]} />
           {mode === "long" ? (
             <div className="space-y-2">
               <p className="text-xs text-ink-400">One {concept.aspect} segment per shot using its keyframes + narrative, then stitch them in order.</p>
-              <Button variant="primary" className="w-full" disabled={busy || !targetShots.length} onClick={() => start("long")}>Generate long video ({targetShots.length} segments)</Button>
+              <Button variant="primary" className="w-full" disabled={busy || !targetShots.length} onClick={() => start("long")}>{scope === "selected" ? "Redo" : "Generate"} long video ({targetShots.length} segments)</Button>
               <Button variant="outline" className="w-full" disabled={busy || !segDone} onClick={stitch}>Stitch {segDone}/{shots.length} finished segments</Button>
             </div>
           ) : (
@@ -116,7 +149,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
               </div>
               <label className="flex items-center gap-2 text-xs text-ink-300"><input type="checkbox" checked={captions} onChange={(e) => setCaptions(e.target.checked)} className="accent-[#4cc9f0]" /> Burn captions (local animatic)</label>
               <p className="text-xs text-ink-400">Each shot becomes a standalone 9:16 short: Claude condenses the beat into hook → idea → payoff; keyframes are re-rendered vertically from the same SceneScript.</p>
-              <Button variant="primary" className="w-full" disabled={busy || !targetShots.length} onClick={() => start("short")}>Generate {targetShots.length} shorts</Button>
+              <Button variant="primary" className="w-full" disabled={busy || !targetShots.length} onClick={() => start("short")}>{scope === "selected" ? "Redo" : "Generate"} {targetShots.length} shorts</Button>
             </div>
           )}
         </div>
@@ -146,8 +179,9 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
               <tbody>
                 {shots.map((s, i) => (
                   <tr key={s.id} className="border-t border-ink-800 align-top">
-                    <td className="w-64 p-3">
+                    <td className="w-72 p-3">
                       <div className="flex gap-2">
+                        <input type="checkbox" checked={picked.has(s.id)} onChange={() => toggle(s.id)} className="mt-1 accent-[#4cc9f0]" title="Select for redo" />
                         <div className="checker aspect-video w-24 shrink-0 overflow-hidden rounded">{s.mid_frame_url && <img src={s.mid_frame_url} alt="" className="h-full w-full object-cover" />}</div>
                         <div className="min-w-0">
                           <p className="font-mono text-[11px] text-ink-400">#{i + 1} · {s.duration_seconds}s {s.status === "final" ? <Badge tone="final">final</Badge> : null}</p>

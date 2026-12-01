@@ -17,7 +17,16 @@ export interface GenOptions {
   keyframeMode?: "via-mid" | "first-last"; // via-mid: start→mid, mid→end as two clips (uses all 3 keyframes)
   captions?: boolean;
   shotIds?: string[];
+  look?: string;                // render-style direction appended to every prompt
 }
+
+export const DEFAULT_LOOK =
+  "Render as a polished, high-end 3D animated film: fully dimensional characters and sets with real depth, soft global illumination, " +
+  "gentle shadows and ambient occlusion, subtle textures and materials (painted wood, brushed metal, soft fabric, wet rock), " +
+  "volumetric light and atmospheric depth, smooth natural character animation and expressive faces, cinematic camera with depth of field. " +
+  "Stylized and friendly (family animated feature look), NOT photoreal live action. " +
+  "The input keyframes are rough low-poly blocking/layout guides only: match their composition, staging, character placement, colors and camera, " +
+  "but do NOT reproduce the flat low-poly, faceted, untextured look — upgrade everything to rich, rounded, detailed 3D.";
 
 type Task = () => Promise<void>;
 const g = globalThis as unknown as { __vidQ?: { running: number; q: Task[]; aborts: Map<string, AbortController> } };
@@ -54,9 +63,16 @@ export function startGeneration(conceptId: string, opts: GenOptions) {
 }
 
 export function cancelJob(id: string) {
-  Q.aborts.get(id)?.abort();
   const j = videos.get(id);
-  if (j && (j.status === "queued" || j.status === "running")) videos.update(id, { status: "error", error: "cancelled" });
+  if (j && (j.status === "queued" || j.status === "running")) videos.update(id, { status: "cancelled", error: null });
+  Q.aborts.get(id)?.abort();
+}
+
+/** Cancel every queued/running job for a concept. Returns how many were cancelled. */
+export function cancelAll(conceptId: string): number {
+  const active = videos.byConcept(conceptId).filter((j) => j.status === "queued" || j.status === "running");
+  for (const j of active) cancelJob(j.id);
+  return active.length;
 }
 
 async function renderFrame(code: string, t: number, aspect: string, rel: string): Promise<FrameRef> {
@@ -65,11 +81,13 @@ async function renderFrame(code: string, t: number, aspect: string, rel: string)
   return { url, path: absPath(rel) };
 }
 
-function basePrompt(c: Concept, s: Shot) {
+function basePrompt(c: Concept, s: Shot, look: string) {
   return [
-    `${c.style ? c.style + ". " : ""}${s.narrative}`,
+    s.narrative,
     s.camera_notes ? `Camera: ${s.camera_notes}.` : "",
-    "The reference keyframes are low-poly layout guides: keep the composition, characters, colors and staging, render with polished, consistent animation. No scene cuts.",
+    c.style ? `Style: ${c.style.replace(/\blow[- ]?poly\b\s*/gi, "")}.` : "", // keyframes are low-poly; the video shouldn't be
+    look,
+    "One continuous shot, no scene cuts.",
   ].filter(Boolean).join(" ");
 }
 
@@ -85,7 +103,10 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
   const dir = `${concept.id}/videos/${job.id}`;
   videos.update(jobId, { status: "running", progress: 0.02 });
   try {
-    const prompt = isShort ? await shortScript({ conceptTitle: concept.title, narrative: shot.narrative, seconds }) : basePrompt(concept, shot);
+    const look = (opts.look ?? DEFAULT_LOOK).trim();
+    const prompt = isShort
+      ? `${await shortScript({ conceptTitle: concept.title, narrative: shot.narrative, seconds })} ${look} One continuous shot, vertical framing.`.trim()
+      : basePrompt(concept, shot, look);
     const captionText = opts.captions ?? isShort ? (shot.narrative.match(/"([^"]+)"/)?.[1] ?? shot.narrative) : undefined;
 
     // How many clips? Long clips are split so each fits the model; "via-mid" always uses start→mid→end.
@@ -118,6 +139,7 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
     writeJson(absPath(`${dir}/request.json`), manifest);
     const requestUrl = mediaUrl(`${dir}/request.json`);
 
+    if (signal.aborted) return;
     if (!provider.configured()) {
       videos.update(jobId, { status: "dry_run", progress: 1, request_url: requestUrl, error: `Dry run — set ${provider.env.join(" + ")} to call ${provider.name}.` });
       return;
@@ -128,11 +150,13 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
       const res = await provider.generate(reqs[i], (p) => videos.update(jobId, { progress: 0.05 + (0.9 * (i + p)) / reqs.length }), signal);
       outs.push(res.path);
     }
+    if (signal.aborted) return;
     const final = absPath(`${dir}/${isShort ? "short" : "segment"}.mp4`);
     if (outs.length === 1) renameSync(outs[0], final);
     else { const [w, h] = aspect === "9:16" ? [720, 1280] : [1280, 720]; await concat(outs, final, w, h); }
     videos.update(jobId, { status: "done", progress: 1, video_url: mediaUrl(path.relative(absPath(""), final)), error: null });
   } catch (e) {
+    if (signal.aborted || videos.get(jobId)?.status === "cancelled") return;
     videos.update(jobId, { status: "error", error: (e as Error).message });
   }
 }
