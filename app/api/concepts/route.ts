@@ -12,7 +12,7 @@ export async function POST(req: Request) {
   const b = await req.json();
   const shotSeconds = Number(b.shotSeconds) || 10;
   const targetDuration = Number(b.targetDuration) || 600;
-  const shotCount = Math.max(1, Math.min(120, Number(b.shotCount) || Math.round(targetDuration / shotSeconds)));
+  const shotCount = Math.max(1, Math.min(200, Number(b.shotCount) || Math.round(targetDuration / shotSeconds)));
   const c = concepts.create({
     title: b.title ?? "", original_prompt: b.prompt ?? "", style: b.style ?? "",
     target_duration: targetDuration, shot_seconds: shotSeconds, aspect: b.aspect ?? "16:9",

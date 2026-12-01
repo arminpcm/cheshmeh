@@ -15,7 +15,8 @@ export default function NewConcept() {
   const [busy, setBusy] = useState(false);
   const [backend, setBackend] = useState<string>("");
   useEffect(() => { api<{ active: string }>("/api/settings").then((s) => setBackend(s.active)); }, []);
-  const shotCount = Math.max(1, Math.round((minutes * 60) / shotSeconds));
+  const [countOverride, setCountOverride] = useState<number | null>(null);
+  const shotCount = countOverride ?? Math.max(1, Math.round((minutes * 60) / shotSeconds));
 
   async function create(mode: "plan" | "blank") {
     setBusy(true);
@@ -39,11 +40,11 @@ export default function NewConcept() {
         </div>
         <div>
           <Label hint={`${minutes} min`}>Target length</Label>
-          <input type="range" min={0.5} max={12} step={0.5} value={minutes} onChange={(e) => setMinutes(Number(e.target.value))} className="w-full accent-[#f5b841]" />
+          <input type="range" min={0.5} max={30} step={0.5} value={minutes} onChange={(e) => { setMinutes(Number(e.target.value)); setCountOverride(null); }} className="w-full accent-[#f5b841]" />
         </div>
         <div>
           <Label hint={`${shotSeconds}s`}>Shot length</Label>
-          <input type="range" min={4} max={15} step={1} value={shotSeconds} onChange={(e) => setShotSeconds(Number(e.target.value))} className="w-full accent-[#f5b841]" />
+          <input type="range" min={4} max={15} step={1} value={shotSeconds} onChange={(e) => { setShotSeconds(Number(e.target.value)); setCountOverride(null); }} className="w-full accent-[#f5b841]" />
         </div>
         <div>
           <Label>Aspect (long version)</Label>
@@ -52,8 +53,10 @@ export default function NewConcept() {
             <option value="9:16">9:16 vertical</option>
           </Select>
         </div>
-        <div className="flex items-end text-sm text-ink-300">
-          <span><b className="text-ink-100">{shotCount}</b> shots · {Math.round(shotCount * shotSeconds / 6) / 10} min</span>
+        <div>
+          <Label hint={`≈ ${Math.round(shotCount * shotSeconds / 6) / 10} min`}>Number of shots</Label>
+          <Input type="number" min={1} max={200} value={shotCount}
+            onChange={(e) => { const n = Math.max(1, Math.min(200, Math.round(Number(e.target.value) || 1))); setCountOverride(n); setMinutes(Math.round((n * shotSeconds) / 30) / 2); }} />
         </div>
       </div>
       <div className="mt-8 flex items-center gap-3">
