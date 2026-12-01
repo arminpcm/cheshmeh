@@ -1,0 +1,266 @@
+// Video model backends. Each provider turns (prompt, first frame, optional last frame) into a clip.
+// Providers without an API key run in "dry run" mode: the exact request is written to disk instead.
+// Add a provider by implementing VideoProvider and appending it to PROVIDERS.
+import { createCanvas } from "@napi-rs/canvas";
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import path from "node:path";
+import { renderScene } from "../scene/render";
+import { encodePngs } from "./ffmpeg";
+import { mediaUrl, publicUrl } from "../media";
+
+export interface FrameRef { path: string; url: string } // absolute path on disk + /api/media URL
+export interface ClipRequest {
+  prompt: string;
+  first: FrameRef;
+  last?: FrameRef;
+  seconds: number;
+  aspect: "16:9" | "9:16";
+  model: string;
+  outPath: string; // absolute path of the mp4 to write
+  // for providers that can render straight from SceneScript (local animatic)
+  code: string; t0: number; t1: number; caption?: string;
+}
+export interface ClipResult { kind: "video"; path: string; remoteUrl?: string; raw?: unknown }
+export interface VideoProvider {
+  id: string;
+  name: string;
+  blurb: string;
+  env: string[];
+  models: { id: string; label: string; lastFrame: boolean; durations: number[] }[];
+  maxClipSeconds: (model: string) => number;
+  supportsLastFrame: (model: string) => boolean;
+  configured(): boolean;
+  /** Request body that would be sent (also used for dry runs). Binary frames are referenced, not inlined. */
+  describe(req: ClipRequest): unknown;
+  generate(req: ClipRequest, progress: (p: number) => void, signal?: AbortSignal): Promise<ClipResult>;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const dataUri = (f: FrameRef) => `data:image/png;base64,${readFileSync(f.path).toString("base64")}`;
+function snap(durations: number[], s: number) { return durations.reduce((a, b) => (Math.abs(b - s) < Math.abs(a - s) ? b : a)); }
+async function download(url: string, out: string, headers: Record<string, string> = {}) {
+  const r = await fetch(url, { headers, redirect: "follow" });
+  if (!r.ok) throw new Error(`download failed ${r.status}`);
+  mkdirSync(path.dirname(out), { recursive: true });
+  writeFileSync(out, Buffer.from(await r.arrayBuffer()));
+}
+async function poll<T>(fn: () => Promise<T | null>, progress: (p: number) => void, signal?: AbortSignal, maxMin = 20): Promise<T> {
+  const start = Date.now();
+  while (Date.now() - start < maxMin * 60_000) {
+    if (signal?.aborted) throw new Error("cancelled");
+    const r = await fn();
+    if (r) return r;
+    progress(Math.min(0.95, (Date.now() - start) / (3 * 60_000)));
+    await sleep(5000);
+  }
+  throw new Error("timed out waiting for provider");
+}
+const model = (p: VideoProvider, id: string) => p.models.find((m) => m.id === id) ?? p.models[0];
+
+// ---------------------------------------------------------------- local animatic
+export const localAnimatic: VideoProvider = {
+  id: "local-animatic",
+  name: "Local animatic (SceneScript → mp4)",
+  blurb: "Renders the shot's SceneScript frame-by-frame and encodes it with ffmpeg. Free, instant, perfect for timing reviews.",
+  env: [],
+  models: [
+    { id: "12fps", label: "12 fps (fast)", lastFrame: true, durations: [] },
+    { id: "24fps", label: "24 fps (smooth)", lastFrame: true, durations: [] },
+  ],
+  maxClipSeconds: () => 600,
+  supportsLastFrame: () => true,
+  configured: () => true,
+  describe: (r) => ({ renderer: "lowpoly-canvas", seconds: r.seconds, aspect: r.aspect, t0: r.t0, t1: r.t1 }),
+  async generate(r, progress) {
+    const fps = r.model === "24fps" ? 24 : 12;
+    const [w, h] = r.aspect === "9:16" ? [540, 960] : [960, 540];
+    const n = Math.max(2, Math.round(r.seconds * fps));
+    async function* frames() {
+      const canvas = createCanvas(w, h);
+      const ctx = canvas.getContext("2d");
+      for (let i = 0; i < n; i++) {
+        const t = r.t0 + ((r.t1 - r.t0) * i) / (n - 1);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        renderScene(ctx as any, r.code, t, w, h);
+        if (r.caption) drawCaption(ctx as unknown as CanvasRenderingContext2D, r.caption, w, h);
+        if (i % 10 === 0) progress(i / n);
+        yield canvas.toBuffer("image/png");
+      }
+    }
+    await encodePngs(frames(), fps, r.outPath);
+    return { kind: "video", path: r.outPath };
+  },
+};
+
+function drawCaption(ctx: CanvasRenderingContext2D, text: string, w: number, h: number) {
+  const size = Math.round(w / 22);
+  ctx.font = `600 ${size}px "Helvetica Neue", Arial, sans-serif`;
+  const words = text.split(/\s+/), lines: string[] = [];
+  let cur = "";
+  for (const wd of words) {
+    const t = cur ? cur + " " + wd : wd;
+    if (ctx.measureText(t).width > w * 0.86 && cur) { lines.push(cur); cur = wd; } else cur = t;
+  }
+  if (cur) lines.push(cur);
+  const shown = lines.slice(0, 4);
+  const boxH = shown.length * size * 1.3 + size;
+  const y0 = h - boxH - h * 0.08;
+  ctx.fillStyle = "rgba(0,0,0,.55)";
+  ctx.fillRect(w * 0.04, y0, w * 0.92, boxH);
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  shown.forEach((l, i) => ctx.fillText(l, w / 2, y0 + size / 2 + i * size * 1.3));
+}
+
+// ---------------------------------------------------------------- Runway
+export const runway: VideoProvider = {
+  id: "runway",
+  name: "Runway",
+  blurb: "Runway API image_to_video. gen4_turbo uses the first frame only; veo3.1 models accept first + last.",
+  env: ["RUNWAYML_API_SECRET"],
+  models: [
+    { id: "gen4_turbo", label: "Gen-4 Turbo", lastFrame: false, durations: [5, 10] },
+    { id: "veo3.1_fast", label: "Veo 3.1 Fast (via Runway)", lastFrame: true, durations: [4, 6, 8] },
+    { id: "veo3.1", label: "Veo 3.1 (via Runway)", lastFrame: true, durations: [4, 6, 8] },
+  ],
+  maxClipSeconds: (m) => Math.max(...model(runway, m).durations),
+  supportsLastFrame: (m) => model(runway, m).lastFrame,
+  configured: () => !!process.env.RUNWAYML_API_SECRET,
+  describe(r) {
+    const m = model(runway, r.model);
+    const imgs = [{ uri: r.first.url, position: "first" }, ...(r.last && m.lastFrame ? [{ uri: r.last.url, position: "last" }] : [])];
+    return { endpoint: "POST https://api.dev.runwayml.com/v1/image_to_video", body: { model: m.id, promptImage: imgs, promptText: r.prompt.slice(0, 1000), ratio: r.aspect === "9:16" ? "720:1280" : "1280:720", duration: snap(m.durations, r.seconds) } };
+  },
+  async generate(r, progress, signal) {
+    const body = this.describe(r) as { body: { promptImage: { uri: string; position: string }[] } };
+    body.body.promptImage = body.body.promptImage.map((p) => ({ ...p, uri: dataUri(p.position === "first" ? r.first : r.last!) }));
+    const headers = { Authorization: `Bearer ${process.env.RUNWAYML_API_SECRET}`, "X-Runway-Version": "2024-11-06", "Content-Type": "application/json" };
+    const res = await fetch("https://api.dev.runwayml.com/v1/image_to_video", { method: "POST", headers, body: JSON.stringify(body.body), signal });
+    const j = await res.json();
+    if (!res.ok) throw new Error(`Runway ${res.status}: ${JSON.stringify(j).slice(0, 300)}`);
+    const task = await poll(async () => {
+      const t = await (await fetch(`https://api.dev.runwayml.com/v1/tasks/${j.id}`, { headers, signal })).json();
+      if (t.status === "FAILED") throw new Error(`Runway failed: ${t.failure ?? "unknown"}`);
+      return t.status === "SUCCEEDED" ? t : null;
+    }, progress, signal);
+    await download(task.output[0], r.outPath);
+    return { kind: "video", path: r.outPath, remoteUrl: task.output[0], raw: task };
+  },
+};
+
+// ---------------------------------------------------------------- Luma
+export const luma: VideoProvider = {
+  id: "luma",
+  name: "Luma Dream Machine",
+  blurb: "Ray 2 with frame0/frame1 keyframes. Luma needs public image URLs: set PUBLIC_BASE_URL (e.g. an ngrok tunnel).",
+  env: ["LUMAAI_API_KEY", "PUBLIC_BASE_URL"],
+  models: [
+    { id: "ray-2", label: "Ray 2", lastFrame: true, durations: [5, 9] },
+    { id: "ray-flash-2", label: "Ray 2 Flash", lastFrame: true, durations: [5, 9] },
+  ],
+  maxClipSeconds: () => 9,
+  supportsLastFrame: () => true,
+  configured: () => !!process.env.LUMAAI_API_KEY && !!process.env.PUBLIC_BASE_URL,
+  describe(r) {
+    const kf: Record<string, unknown> = { frame0: { type: "image", url: publicUrl(r.first.url) ?? r.first.url } };
+    if (r.last) kf.frame1 = { type: "image", url: publicUrl(r.last.url) ?? r.last.url };
+    return { endpoint: "POST https://api.lumalabs.ai/dream-machine/v1/generations", body: { prompt: r.prompt, model: r.model, keyframes: kf, aspect_ratio: r.aspect, duration: `${snap([5, 9], r.seconds)}s`, loop: false } };
+  },
+  async generate(r, progress, signal) {
+    const { body } = this.describe(r) as { body: unknown };
+    const headers = { authorization: `Bearer ${process.env.LUMAAI_API_KEY}`, "content-type": "application/json", accept: "application/json" };
+    const res = await fetch("https://api.lumalabs.ai/dream-machine/v1/generations", { method: "POST", headers, body: JSON.stringify(body), signal });
+    const j = await res.json();
+    if (!res.ok) throw new Error(`Luma ${res.status}: ${JSON.stringify(j).slice(0, 300)}`);
+    const g = await poll(async () => {
+      const t = await (await fetch(`https://api.lumalabs.ai/dream-machine/v1/generations/${j.id}`, { headers, signal })).json();
+      if (t.state === "failed") throw new Error(`Luma failed: ${t.failure_reason ?? "unknown"}`);
+      return t.state === "completed" ? t : null;
+    }, progress, signal);
+    await download(g.assets.video, r.outPath);
+    return { kind: "video", path: r.outPath, remoteUrl: g.assets.video, raw: g };
+  },
+};
+
+// ---------------------------------------------------------------- Google Veo (Gemini API)
+export const veo: VideoProvider = {
+  id: "veo",
+  name: "Google Veo (Gemini API)",
+  blurb: "predictLongRunning with image + lastFrame. Model ids change often — override with VEO_MODEL if needed.",
+  env: ["GEMINI_API_KEY"],
+  models: [
+    { id: process.env.VEO_MODEL || "veo-3.1-generate-001", label: "Veo 3.1", lastFrame: true, durations: [4, 6, 8] },
+    { id: "veo-3.1-fast-generate-001", label: "Veo 3.1 Fast", lastFrame: true, durations: [4, 6, 8] },
+  ],
+  maxClipSeconds: () => 8,
+  supportsLastFrame: () => true,
+  configured: () => !!process.env.GEMINI_API_KEY,
+  describe(r) {
+    const inst: Record<string, unknown> = { prompt: r.prompt, image: { bytesBase64Encoded: `<${r.first.url}>`, mimeType: "image/png" } };
+    if (r.last) inst.lastFrame = { bytesBase64Encoded: `<${r.last.url}>`, mimeType: "image/png" };
+    return { endpoint: `POST https://generativelanguage.googleapis.com/v1beta/models/${r.model}:predictLongRunning`, body: { instances: [inst], parameters: { aspectRatio: r.aspect, durationSeconds: snap([4, 6, 8], r.seconds) } } };
+  },
+  async generate(r, progress, signal) {
+    const base = "https://generativelanguage.googleapis.com/v1beta";
+    const headers = { "x-goog-api-key": process.env.GEMINI_API_KEY!, "Content-Type": "application/json" };
+    const b64 = (f: FrameRef) => readFileSync(f.path).toString("base64");
+    const inst: Record<string, unknown> = { prompt: r.prompt, image: { bytesBase64Encoded: b64(r.first), mimeType: "image/png" } };
+    if (r.last) inst.lastFrame = { bytesBase64Encoded: b64(r.last), mimeType: "image/png" };
+    const res = await fetch(`${base}/models/${r.model}:predictLongRunning`, { method: "POST", headers, signal, body: JSON.stringify({ instances: [inst], parameters: { aspectRatio: r.aspect, durationSeconds: snap([4, 6, 8], r.seconds) } }) });
+    const op = await res.json();
+    if (!res.ok) throw new Error(`Veo ${res.status}: ${JSON.stringify(op).slice(0, 300)}`);
+    const done = await poll(async () => {
+      const s = await (await fetch(`${base}/${op.name}`, { headers, signal })).json();
+      if (s.error) throw new Error(`Veo failed: ${s.error.message}`);
+      return s.done ? s : null;
+    }, progress, signal);
+    const uri = done.response?.generateVideoResponse?.generatedSamples?.[0]?.video?.uri;
+    if (!uri) throw new Error("Veo returned no video (possibly filtered)");
+    await download(uri, r.outPath, { "x-goog-api-key": process.env.GEMINI_API_KEY! });
+    return { kind: "video", path: r.outPath, remoteUrl: uri, raw: done };
+  },
+};
+
+// ---------------------------------------------------------------- fal.ai (Kling & friends)
+export const fal: VideoProvider = {
+  id: "fal",
+  name: "fal.ai (Kling)",
+  blurb: "fal queue API. Kling 2.x image-to-video with image_url + tail_image_url. Any fal model id works.",
+  env: ["FAL_KEY"],
+  models: [
+    { id: "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", label: "Kling 2.5 Turbo Pro", lastFrame: true, durations: [5, 10] },
+    { id: "fal-ai/kling-video/v2.1/pro/image-to-video", label: "Kling 2.1 Pro", lastFrame: true, durations: [5, 10] },
+  ],
+  maxClipSeconds: () => 10,
+  supportsLastFrame: (m) => model(fal, m).lastFrame,
+  configured: () => !!process.env.FAL_KEY,
+  describe(r) {
+    const body: Record<string, unknown> = { prompt: r.prompt, image_url: r.first.url, duration: String(snap([5, 10], r.seconds)), aspect_ratio: r.aspect };
+    if (r.last) body.tail_image_url = r.last.url;
+    return { endpoint: `POST https://queue.fal.run/${r.model}`, body };
+  },
+  async generate(r, progress, signal) {
+    const { body } = this.describe(r) as { body: Record<string, unknown> };
+    body.image_url = dataUri(r.first);
+    if (r.last) body.tail_image_url = dataUri(r.last);
+    const headers = { Authorization: `Key ${process.env.FAL_KEY}`, "Content-Type": "application/json" };
+    const res = await fetch(`https://queue.fal.run/${r.model}`, { method: "POST", headers, body: JSON.stringify(body), signal });
+    const sub = await res.json();
+    if (!res.ok) throw new Error(`fal ${res.status}: ${JSON.stringify(sub).slice(0, 300)}`);
+    await poll(async () => {
+      const s = await (await fetch(sub.status_url, { headers, signal })).json();
+      if (s.status === "FAILED" || s.error) throw new Error(`fal failed: ${JSON.stringify(s).slice(0, 200)}`);
+      return s.status === "COMPLETED" ? s : null;
+    }, progress, signal);
+    const out = await (await fetch(sub.response_url, { headers, signal })).json();
+    const url = out.video?.url;
+    if (!url) throw new Error(`fal returned no video: ${JSON.stringify(out).slice(0, 200)}`);
+    await download(url, r.outPath);
+    return { kind: "video", path: r.outPath, remoteUrl: url, raw: out };
+  },
+};
+
+export const PROVIDERS: VideoProvider[] = [localAnimatic, runway, veo, luma, fal];
+export const getProvider = (id: string) => PROVIDERS.find((p) => p.id === id) ?? localAnimatic;
+export { mediaUrl };

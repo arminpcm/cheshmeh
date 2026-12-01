@@ -1,0 +1,20 @@
+import { NextResponse } from "next/server";
+import { settings } from "@/lib/db";
+import { BACKENDS, activeBackend } from "@/lib/ai/backends";
+import { PROVIDERS } from "@/lib/video/providers";
+
+export async function GET() {
+  const backends = await Promise.all(BACKENDS.map(async (b) => ({ id: b.id, name: b.name, ...(await b.available()) })));
+  return NextResponse.json({
+    settings: settings.all(),
+    backends,
+    active: (await activeBackend()).id,
+    providers: PROVIDERS.map((p) => ({ id: p.id, name: p.name, blurb: p.blurb, env: p.env, configured: p.configured(), models: p.models })),
+  });
+}
+
+export async function POST(req: Request) {
+  const b = (await req.json()) as Record<string, string>;
+  for (const [k, v] of Object.entries(b)) settings.set(k, String(v));
+  return NextResponse.json(settings.all());
+}

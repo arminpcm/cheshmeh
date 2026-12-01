@@ -1,0 +1,190 @@
+"use client";
+import Link from "next/link";
+import { use, useCallback, useEffect, useState } from "react";
+import type { Concept, GeneratedVideo, Shot } from "@/lib/db";
+import { api, Badge, Button, cn, Label, Select, Spinner, Tabs } from "@/components/ui";
+
+interface ProviderInfo { id: string; name: string; blurb: string; env: string[]; configured: boolean; models: { id: string; label: string; lastFrame: boolean; durations: number[] }[] }
+
+const tone = (s: GeneratedVideo["status"]) => (s === "done" ? "final" : s === "error" ? "error" : s === "dry_run" ? "warn" : "working");
+
+export default function GeneratePage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = use(params);
+  const [concept, setConcept] = useState<Concept | null>(null);
+  const [shots, setShots] = useState<Shot[]>([]);
+  const [jobs, setJobs] = useState<GeneratedVideo[]>([]);
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [provider, setProvider] = useState("local-animatic");
+  const [model, setModel] = useState("");
+  const [mode, setMode] = useState<"long" | "short">("long");
+  const [shortSeconds, setShortSeconds] = useState(25);
+  const [kfMode, setKfMode] = useState<"via-mid" | "first-last">("via-mid");
+  const [captions, setCaptions] = useState(true);
+  const [onlyFinal, setOnlyFinal] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    const [c, j] = await Promise.all([api<{ concept: Concept; shots: Shot[] }>(`/api/concepts/${id}`), api<GeneratedVideo[]>(`/api/concepts/${id}/generate`)]);
+    setConcept(c.concept); setShots(c.shots); setJobs(j);
+  }, [id]);
+  useEffect(() => {
+    load();
+    api<{ providers: ProviderInfo[]; settings: Record<string, string> }>("/api/settings").then((s) => {
+      setProviders(s.providers);
+      const d = s.settings["video.provider"];
+      if (d && s.providers.some((p) => p.id === d)) setProvider(d);
+    });
+  }, [load]);
+  const running = jobs.some((j) => j.status === "queued" || j.status === "running");
+  useEffect(() => { if (!running) return; const h = setInterval(load, 2000); return () => clearInterval(h); }, [running, load]);
+
+  const prov = providers.find((p) => p.id === provider);
+  useEffect(() => { if (prov) setModel(prov.models[0].id); }, [prov]);
+  const finals = shots.filter((s) => s.status === "final");
+  const targetShots = onlyFinal ? finals : shots;
+
+  async function start(type: "long" | "short") {
+    setBusy(true);
+    await api("/api/settings", { method: "POST", json: { "video.provider": provider } });
+    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type, provider, model, shortSeconds, keyframeMode: kfMode, captions: type === "short" ? captions : false, shotIds: targetShots.map((s) => s.id) } });
+    await load(); setBusy(false);
+  }
+  async function stitch() { setBusy(true); await api(`/api/concepts/${id}/stitch`, { method: "POST" }); await load(); setBusy(false); }
+
+  const latest = (shotId: string, type: GeneratedVideo["type"]) => jobs.find((j) => j.shot_id === shotId && j.type === type);
+  const stitched = jobs.filter((j) => j.type === "long_stitched");
+  const segDone = shots.filter((s) => jobs.some((j) => j.shot_id === s.id && j.type === "long_segment" && j.status === "done")).length;
+
+  if (!concept) return <div className="grid h-96 place-items-center"><Spinner /></div>;
+
+  return (
+    <main className="mx-auto max-w-7xl px-6 py-8">
+      <div className="mb-6 flex items-end justify-between">
+        <div>
+          <Link href={`/concepts/${id}`} className="text-xs text-ink-400 hover:text-ink-100">← back to shot editor</Link>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight">Generate · {concept.title}</h1>
+          <p className="mt-1 text-sm text-ink-400">{finals.length}/{shots.length} shots final · {Math.round(shots.reduce((a, s) => a + s.duration_seconds, 0))}s total</p>
+        </div>
+        {finals.length < shots.length && <Badge tone="warn">{shots.length - finals.length} shots still draft</Badge>}
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-[340px_1fr]">
+        {/* controls */}
+        <div className="space-y-5 rounded-xl border border-ink-800 bg-ink-900 p-4">
+          <div>
+            <Label>Video model</Label>
+            <div className="space-y-1.5">
+              {providers.map((p) => (
+                <button key={p.id} onClick={() => setProvider(p.id)} className={cn("w-full rounded-md border p-2.5 text-left transition", provider === p.id ? "border-cue/60 bg-cue/5" : "border-ink-700 hover:border-ink-500")}>
+                  <div className="flex items-center justify-between"><span className="text-sm font-medium">{p.name}</span>{p.configured ? <Badge tone="final">ready</Badge> : <Badge tone="warn">dry run</Badge>}</div>
+                  {provider === p.id && <p className="mt-1 text-[11px] leading-snug text-ink-400">{p.blurb}{!p.configured && <> Set <code className="text-ink-300">{p.env.join(", ")}</code> in .env.local to call it for real.</>}</p>}
+                </button>
+              ))}
+            </div>
+          </div>
+          {prov && (
+            <div>
+              <Label>Model</Label>
+              <Select value={model} onChange={(e) => setModel(e.target.value)} className="w-full">
+                {prov.models.map((m) => <option key={m.id} value={m.id}>{m.label}{m.lastFrame ? "" : " (first frame only)"}</option>)}
+              </Select>
+            </div>
+          )}
+          {provider !== "local-animatic" && (
+            <div>
+              <Label>Keyframe use</Label>
+              <Tabs value={kfMode} onChange={setKfMode} items={[{ id: "via-mid", label: "start→mid→end" }, { id: "first-last", label: "start→end" }]} />
+              <p className="mt-1 text-[11px] text-ink-400">{kfMode === "via-mid" ? "Two clips per shot (start→mid, mid→end) so all three keyframes guide motion." : "One clip per shot (split further only if longer than the model allows)."}</p>
+            </div>
+          )}
+          <div>
+            <Label>Shots</Label>
+            <Tabs value={onlyFinal ? "final" : "all"} onChange={(v) => setOnlyFinal(v === "final")} items={[{ id: "all", label: `All (${shots.length})` }, { id: "final", label: `Final only (${finals.length})` }]} />
+          </div>
+          <Tabs value={mode} onChange={setMode} items={[{ id: "long", label: "Long version" }, { id: "short", label: "Shorts" }]} />
+          {mode === "long" ? (
+            <div className="space-y-2">
+              <p className="text-xs text-ink-400">One {concept.aspect} segment per shot using its keyframes + narrative, then stitch them in order.</p>
+              <Button variant="primary" className="w-full" disabled={busy || !targetShots.length} onClick={() => start("long")}>Generate long video ({targetShots.length} segments)</Button>
+              <Button variant="outline" className="w-full" disabled={busy || !segDone} onClick={stitch}>Stitch {segDone}/{shots.length} finished segments</Button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div>
+                <Label hint={`${shortSeconds}s`}>Short length</Label>
+                <input type="range" min={10} max={60} step={1} value={shortSeconds} onChange={(e) => setShortSeconds(Number(e.target.value))} className="w-full accent-[#f5b841]" />
+              </div>
+              <label className="flex items-center gap-2 text-xs text-ink-300"><input type="checkbox" checked={captions} onChange={(e) => setCaptions(e.target.checked)} className="accent-[#4cc9f0]" /> Burn captions (local animatic)</label>
+              <p className="text-xs text-ink-400">Each shot becomes a standalone 9:16 short: Claude condenses the beat into hook → idea → payoff; keyframes are re-rendered vertically from the same SceneScript.</p>
+              <Button variant="primary" className="w-full" disabled={busy || !targetShots.length} onClick={() => start("short")}>Generate {targetShots.length} shorts</Button>
+            </div>
+          )}
+        </div>
+
+        {/* results */}
+        <div className="space-y-6">
+          {stitched.length > 0 && (
+            <div className="rounded-xl border border-ink-800 bg-ink-900 p-4">
+              <h2 className="mb-3 text-sm font-semibold">Stitched long video</h2>
+              {stitched.slice(0, 1).map((j) => (
+                <div key={j.id}>
+                  {j.video_url ? <video src={j.video_url} controls className="w-full rounded-lg bg-black" /> : <Badge tone={tone(j.status)}>{j.status}</Badge>}
+                  <div className="mt-2 flex items-center gap-3 text-xs">
+                    {j.video_url && <a href={j.video_url} download className="text-cue hover:underline">Download mp4</a>}
+                    {j.error && <span className="text-reel">{j.error}</span>}
+                    <span className="ml-auto text-ink-400">{new Date(j.created_at + "Z").toLocaleString()}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="overflow-hidden rounded-xl border border-ink-800">
+            <table className="w-full text-sm">
+              <thead className="bg-ink-900 text-left text-[11px] uppercase tracking-wider text-ink-400">
+                <tr><th className="p-3">Shot</th><th className="p-3">Long segment</th><th className="p-3">Short</th></tr>
+              </thead>
+              <tbody>
+                {shots.map((s, i) => (
+                  <tr key={s.id} className="border-t border-ink-800 align-top">
+                    <td className="w-64 p-3">
+                      <div className="flex gap-2">
+                        <div className="checker aspect-video w-24 shrink-0 overflow-hidden rounded">{s.mid_frame_url && <img src={s.mid_frame_url} alt="" className="h-full w-full object-cover" />}</div>
+                        <div className="min-w-0">
+                          <p className="font-mono text-[11px] text-ink-400">#{i + 1} · {s.duration_seconds}s {s.status === "final" ? <Badge tone="final">final</Badge> : null}</p>
+                          <p className="line-clamp-3 text-[11px] text-ink-300">{s.narrative}</p>
+                        </div>
+                      </div>
+                    </td>
+                    {(["long_segment", "short"] as const).map((type) => {
+                      const j = latest(s.id, type);
+                      return (
+                        <td key={type} className="p-3">
+                          {!j ? <span className="text-xs text-ink-400">—</span> : (
+                            <div className="space-y-1.5">
+                              <div className="flex items-center gap-2">
+                                <Badge tone={tone(j.status)}>{j.status === "dry_run" ? "dry run" : j.status}</Badge>
+                                <span className="truncate text-[11px] text-ink-400">{j.provider} · {j.model}</span>
+                              </div>
+                              {(j.status === "running" || j.status === "queued") && <div className="h-1 overflow-hidden rounded bg-ink-700"><div className="h-full bg-cue transition-all" style={{ width: `${j.progress * 100}%` }} /></div>}
+                              {j.video_url && <video src={j.video_url} controls preload="metadata" className={cn("rounded bg-black", type === "short" ? "h-48" : "w-full max-w-xs")} />}
+                              <div className="flex flex-wrap gap-3 text-[11px]">
+                                {j.video_url && <a href={j.video_url} download className="text-cue hover:underline">Download</a>}
+                                {j.request_url && <a href={j.request_url} target="_blank" className="text-ink-300 hover:underline">Request + keyframes</a>}
+                                {(j.status === "running" || j.status === "queued") && <button onClick={async () => { await api(`/api/jobs/${j.id}`, { method: "DELETE" }); load(); }} className="text-red-300 hover:underline">Cancel</button>}
+                              </div>
+                              {j.error && <p className={cn("text-[11px]", j.status === "dry_run" ? "text-reel" : "text-red-300")}>{j.error}</p>}
+                            </div>
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+}

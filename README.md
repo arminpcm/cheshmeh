@@ -1,0 +1,92 @@
+# ShotForge: AI storyboard → video pipeline (runs locally)
+
+You type a prompt and get a board of ~10-second shots. Each shot is written as **SceneScript**, a compact,
+editable scene format. You block shots visually (or ask Claude to change them), lock three low-poly keyframes
+per shot, then generate a long video (stitched segments) and standalone vertical shorts with the video model
+of your choice.
+
+## Quick start
+
+```bash
+npm install          # needs Node 20+; ffmpeg on PATH for video output
+cp .env.example .env.local   # optional: video API keys
+npm run dev          # http://localhost:3000
+```
+
+* **AI:** by default ShotForge uses the **Claude Code CLI** you already have logged in. It runs
+  `claude -p --output-format json --tools ""`, so no API key is needed. Fallbacks are `ANTHROPIC_API_KEY`
+  or offline templates. You can switch in **Settings**.
+* **Video:** *Local animatic* (SceneScript → mp4 via ffmpeg) always works. Runway, Google Veo, fal.ai (Kling)
+  and Luma are called for real when their keys are set. Without a key they run as a **dry run**: the exact
+  request plus keyframe PNGs are saved, so you can inspect them before spending credits.
+* **Data:** SQLite + media files live in `./data` (override with `SHOTFORGE_DATA_DIR`).
+
+## Workflow
+
+1. **New concept:** enter the prompt, style, length and shot length. Claude plans the arc and a *style bible*
+   (palette + recurring cast as SceneScript lines), then writes every shot in the background, a few at a time.
+2. **Shot editor:**
+   * Viewport: click to select. Drag to move on the ground, shift-drag to lift, alt-drag to turn,
+     ctrl to snap. Drag empty space to orbit the camera; scroll to dolly.
+   * Start / Mid / End tabs (keys 1/2/3). Edits made on Mid or End become `@mid` / `@end` overrides;
+     the scrubber and ▶ (space) preview the interpolated motion live.
+   * Scene tab: outliner and inspector with draggable number fields and color pickers. Code tab: the
+     SceneScript itself. History tab: every render and AI edit, restorable. Bible tab: shared cast and palette.
+   * ✦ **Edit with Claude** for instructions like "make her wave at the end and push the camera in".
+     **Write from narrative** rewrites the whole scene.
+   * **Regenerate keyframes** renders the start/mid/end PNGs on the server. **Mark shot final** marks the shot
+     done; the header shows *X / Y final*.
+3. **Generate:** pick a provider and model.
+   * **Long:** one segment per shot. With "start→mid→end" each shot becomes two clips (start→mid,
+     mid→end), so all three keyframes guide the motion. Then **Stitch** concatenates the shots in order.
+   * **Shorts:** each shot becomes a standalone 9:16 clip (default 25s, adjustable). Claude condenses the
+     beat into hook → idea → payoff, and the keyframes are re-rendered vertically from the same SceneScript.
+
+## SceneScript (the source of truth)
+
+```
+sky c=#8ecae6 c2=#e0fbfc fog=0.01
+ground c=#90be6d
+cam p=0,2.6,9 at=0,1,0 fov=42
+kid char p=-3,0,1 r=0,30,0 c=#ef476f c2=#ffcda8 c3=#3d2b1f
+pot cyl p=1,0.3,0.5 s=0.8,0.6,0.8 c=#bc6c25
+pot.soil cyl p=0,0.45,0 s=0.9,0.1,0.9 c=#582f0e     # dotted id = child of "pot"
+title text "How do plants grow?" p=0,3.4,0 s=0.55 c=#fff
+
+@mid kid p=-1.2,0,1 ra=60
+@end kid p=-0.6,0,1.2 la=150 ra=150
+@end cam p=0.5,1.9,6.5 at=0.5,1.4,0
+```
+
+* One statement per line: `id shape key=value…`. Globals are `cam sun amb sky ground`.
+* Primitives: `box sphere cyl cone pyramid plane torus text group`. Presets: `char` (posable arms and legs),
+  `tree`, `cloud`.
+* Lines without a prefix describe the **start** keyframe. `@mid` / `@end` lines override any property.
+  Numbers and colors interpolate.
+* A typical shot is 0.5–1 KB, which is much smaller than SVG for the same scene, easy for a model to write,
+  and easy to diff. Because the code is the source of truth, the app can render **any** intermediate frame.
+  That is how long shots are split for models capped at 5–10s, and how shorts get vertical keyframes.
+
+Full reference: `lib/scene/spec.ts`. It is also shown in the editor's Code tab and sent to Claude.
+
+## Architecture & extension points
+
+| Area | Where | How to extend |
+|---|---|---|
+| Scene format | `lib/scene/{parse,evaluate,edit}.ts` | Add shapes in `types.ts` and geometry in `meshes.ts` |
+| Renderer (browser + server) | `lib/scene/render.ts` builds a depth-sorted draw list, painted via Canvas 2D | |
+| Keyframe renderer registry | `lib/render/index.ts` | `registerRenderer({ id, render(code, t, size) })`, e.g. Three.js + headless Chrome |
+| AI backends | `lib/ai/backends.ts` (Claude Code CLI, Anthropic API, offline) | Implement `LLMBackend` |
+| AI prompts | `lib/ai/tasks.ts` (plan, write shot, revise, condense to short) | |
+| Video providers | `lib/video/providers.ts` | Implement `VideoProvider` and append it to `PROVIDERS` |
+| Jobs / stitching | `lib/video/jobs.ts`, `lib/video/ffmpeg.ts` | In-process queue, so no Redis is needed locally |
+| Storage | `lib/media.ts` (local fs, served at `/api/media/…`) | Swap for S3 |
+| DB | `lib/db.ts` (better-sqlite3): concepts, shots, shot_versions, generated_videos, settings | |
+
+Provider notes:
+* **Runway:** `gen4_turbo` takes the first frame only. The `veo3.1*` models through Runway take first + last.
+* **Veo:** model ids change often. Set `VEO_MODEL` if the default 404s.
+* **Luma:** needs public image URLs. Set `PUBLIC_BASE_URL` to a tunnel (e.g. ngrok) pointing at localhost:3000.
+* **fal:** any fal image-to-video model id works if it accepts `image_url` / `tail_image_url`.
+
+`npm run test:scene` renders the sample scene to `tmp/` and exercises the edit API.
