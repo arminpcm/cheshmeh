@@ -13,6 +13,7 @@ export interface ClipRequest {
   prompt: string;
   first: FrameRef;
   last?: FrameRef;
+  mids?: FrameRef[]; // extra in-between keyframes for models that accept them (e.g. Kling 4.0)
   seconds: number;
   aspect: "16:9" | "9:16";
   model: string;
@@ -29,6 +30,8 @@ export interface VideoProvider {
   models: { id: string; label: string; lastFrame: boolean; durations: number[] }[];
   maxClipSeconds: (model: string) => number;
   supportsLastFrame: (model: string) => boolean;
+  /** How many in-between keyframes the model accepts in one call (0 = none). */
+  maxMiddleFrames?: (model: string) => number;
   configured(): boolean;
   /** Request body that would be sent (also used for dry runs). Binary frames are referenced, not inlined. */
   describe(req: ClipRequest): unknown;
@@ -223,39 +226,59 @@ export const veo: VideoProvider = {
 };
 
 // ---------------------------------------------------------------- fal.ai (Kling & friends)
+// Kling 4.0 takes start + up to 8 middle + end frames in one call (3–30 s). Older Kling 2.x uses image_url/tail_image_url.
+const FAL_V4 = "kling/v4/image-to-video";
 export const fal: VideoProvider = {
   id: "fal",
   name: "fal.ai (Kling)",
-  blurb: "fal queue API. Kling 2.x image-to-video with image_url + tail_image_url. Any fal model id works.",
+  blurb: "fal queue API. Default Kling 4.0: start + mid + end keyframes in a single 3–30 s generation (always outputs audio). Kling 2.5 Turbo is the cheaper legacy option.",
   env: ["FAL_KEY"],
   models: [
-    { id: "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", label: "Kling 2.5 Turbo Pro", lastFrame: true, durations: [5, 10] },
-    { id: "fal-ai/kling-video/v2.1/pro/image-to-video", label: "Kling 2.1 Pro", lastFrame: true, durations: [5, 10] },
+    { id: FAL_V4, label: "Kling 4.0 (start+mid+end)", lastFrame: true, durations: [] },
+    { id: "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", label: "Kling 2.5 Turbo Pro (legacy)", lastFrame: true, durations: [5, 10] },
   ],
-  maxClipSeconds: () => 10,
+  maxClipSeconds: (m) => (m === FAL_V4 ? 30 : 10),
   supportsLastFrame: (m) => model(fal, m).lastFrame,
+  maxMiddleFrames: (m) => (m === FAL_V4 ? 8 : 0),
   configured: () => !!process.env.FAL_KEY,
   describe(r) {
+    if (r.model === FAL_V4) {
+      const body: Record<string, unknown> = {
+        prompt: r.prompt, start_image_url: r.first.url, duration: Math.max(3, Math.min(30, Math.round(r.seconds))),
+        resolution: process.env.FAL_RESOLUTION || "720p",
+      };
+      if (r.mids?.length) body.middle_image_urls = r.mids.map((m) => m.url);
+      if (r.last) body.end_image_url = r.last.url;
+      return { endpoint: `POST https://queue.fal.run/${r.model}`, body };
+    }
     const body: Record<string, unknown> = { prompt: r.prompt, image_url: r.first.url, duration: String(snap([5, 10], r.seconds)), aspect_ratio: r.aspect };
     if (r.last) body.tail_image_url = r.last.url;
     return { endpoint: `POST https://queue.fal.run/${r.model}`, body };
   },
   async generate(r, progress, signal) {
     const { body } = this.describe(r) as { body: Record<string, unknown> };
-    body.image_url = dataUri(r.first);
-    if (r.last) body.tail_image_url = dataUri(r.last);
+    // swap /api/media URLs for inline data URIs (fal accepts data URIs)
+    if (r.model === FAL_V4) {
+      body.start_image_url = dataUri(r.first);
+      if (r.mids?.length) body.middle_image_urls = r.mids.map(dataUri);
+      if (r.last) body.end_image_url = dataUri(r.last);
+    } else {
+      body.image_url = dataUri(r.first);
+      if (r.last) body.tail_image_url = dataUri(r.last);
+    }
     const headers = { Authorization: `Key ${process.env.FAL_KEY}`, "Content-Type": "application/json" };
     const res = await fetch(`https://queue.fal.run/${r.model}`, { method: "POST", headers, body: JSON.stringify(body), signal });
     const sub = await res.json();
     if (!res.ok) throw new Error(`fal ${res.status}: ${JSON.stringify(sub).slice(0, 300)}`);
+    // use status_url / response_url exactly as returned (rebuilding them from the model path returns 405)
     await poll(async () => {
       const s = await (await fetch(sub.status_url, { headers, signal })).json();
-      if (s.status === "FAILED" || s.error) throw new Error(`fal failed: ${JSON.stringify(s).slice(0, 200)}`);
+      if (s.status === "FAILED" || s.error) throw new Error(`fal failed: ${JSON.stringify(s).slice(0, 300)}`);
       return s.status === "COMPLETED" ? s : null;
     }, progress, signal);
     const out = await (await fetch(sub.response_url, { headers, signal })).json();
     const url = out.video?.url;
-    if (!url) throw new Error(`fal returned no video: ${JSON.stringify(out).slice(0, 200)}`);
+    if (!url) throw new Error(`fal returned no video: ${JSON.stringify(out).slice(0, 300)}`);
     await download(url, r.outPath);
     return { kind: "video", path: r.outPath, remoteUrl: url, raw: out };
   },

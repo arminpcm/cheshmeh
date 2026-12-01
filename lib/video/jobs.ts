@@ -91,23 +91,29 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
     // How many clips? Long clips are split so each fits the model; "via-mid" always uses start→mid→end.
     const maxClip = provider.maxClipSeconds(job.model);
     const useLast = provider.supportsLastFrame(job.model);
+    const maxMid = provider.maxMiddleFrames?.(job.model) ?? 0;
     let n = Math.ceil(seconds / maxClip);
-    if (provider.id !== "local-animatic" && (opts.keyframeMode ?? "via-mid") === "via-mid" && useLast) n = Math.max(n, 2);
+    // "via-mid": models without middle-frame support get split start→mid, mid→end so the mid keyframe still guides motion
+    if (provider.id !== "local-animatic" && maxMid === 0 && (opts.keyframeMode ?? "via-mid") === "via-mid" && useLast) n = Math.max(n, 2);
     if (provider.id === "local-animatic") n = 1;
+    // models that accept middle frames get in-between keyframes instead (1 per ~8 s of clip)
+    const midCount = maxMid > 0 && (opts.keyframeMode ?? "via-mid") === "via-mid" ? Math.min(maxMid, Math.max(1, Math.round(seconds / n / 8))) : 0;
 
     const reqs: ClipRequest[] = [];
     for (let i = 0; i < n; i++) {
       const t0 = i / n, t1 = (i + 1) / n;
       const first = provider.id === "local-animatic" ? { url: "", path: "" } : await renderFrame(shot.compact_code, t0, aspect, `${dir}/kf-${i}-a.png`);
       const last = provider.id !== "local-animatic" && useLast ? await renderFrame(shot.compact_code, t1, aspect, `${dir}/kf-${i}-b.png`) : undefined;
+      const mids: FrameRef[] = [];
+      for (let k = 1; k <= midCount; k++) mids.push(await renderFrame(shot.compact_code, t0 + ((t1 - t0) * k) / (midCount + 1), aspect, `${dir}/kf-${i}-m${k}.png`));
       reqs.push({
-        prompt: n > 1 ? `${prompt} (part ${i + 1} of ${n})` : prompt, first, last, seconds: seconds / n, aspect,
+        prompt: n > 1 ? `${prompt} (part ${i + 1} of ${n})` : prompt, first, last, mids: mids.length ? mids : undefined, seconds: seconds / n, aspect,
         model: job.model, outPath: absPath(`${dir}/seg-${i}.mp4`), code: shot.compact_code, t0, t1, caption: captionText,
       });
     }
     const manifest = {
       provider: provider.id, model: job.model, type: job.type, shot: { id: shot.id, ord: shot.ord, narrative: shot.narrative },
-      seconds, aspect, prompt, segments: reqs.map((r) => ({ t0: r.t0, t1: r.t1, first: r.first.url || undefined, last: r.last?.url, request: provider.describe(r) })),
+      seconds, aspect, prompt, segments: reqs.map((r) => ({ t0: r.t0, t1: r.t1, first: r.first.url || undefined, mids: r.mids?.map((m) => m.url), last: r.last?.url, request: provider.describe(r) })),
     };
     writeJson(absPath(`${dir}/request.json`), manifest);
     const requestUrl = mediaUrl(`${dir}/request.json`);
