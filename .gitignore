@@ -3,3 +3,4 @@ node_modules
 data
 .env*.local
 tmp
+next-env.d.ts
