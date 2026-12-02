@@ -2,7 +2,7 @@
 // image-edit model, BEFORE they go to the video model. Image-to-video models use the keyframes as the literal
 // first/middle/last frames, so prompting alone can't remove the low-poly look — the frames themselves must change.
 import path from "node:path";
-import { dataUri, download, poll, type FrameRef } from "./providers";
+import { dataUri, download, jsonRetry, PermanentError, poll, type FrameRef } from "./providers";
 import { absPath, mediaUrl } from "../media";
 
 export const DEFAULT_IMAGE_MODEL = process.env.FAL_IMAGE_MODEL || "fal-ai/flux-3-image/edit";
@@ -37,18 +37,16 @@ export async function polishFrame(opts: {
     aspect_ratio: "auto",
   };
   const headers = { Authorization: `Key ${process.env.FAL_KEY}`, "Content-Type": "application/json" };
-  const res = await fetch(`${process.env.FAL_QUEUE_URL || "https://queue.fal.run"}/${model}`, { method: "POST", headers, body: JSON.stringify(body), signal: opts.signal });
-  const sub = await res.json();
-  if (!res.ok) throw new Error(`fal image ${res.status}: ${JSON.stringify(sub).slice(0, 300)}`);
+  const sub = await jsonRetry("fal image", `${process.env.FAL_QUEUE_URL || "https://queue.fal.run"}/${model}`, { method: "POST", headers, body: JSON.stringify(body), signal: opts.signal });
   opts.signal?.addEventListener("abort", () => { if (sub.cancel_url) fetch(sub.cancel_url, { method: "PUT", headers }).catch(() => {}); });
   await poll(async () => {
-    const s = await (await fetch(sub.status_url, { headers, signal: opts.signal })).json();
-    if (s.status === "FAILED" || s.error) throw new Error(`fal image failed: ${JSON.stringify(s).slice(0, 300)}`);
+    const s = await jsonRetry("fal image status", sub.status_url, { headers, signal: opts.signal });
+    if (s.status === "FAILED" || s.error) throw new PermanentError(`fal image failed: ${JSON.stringify(s).slice(0, 300)}`);
     return s.status === "COMPLETED" ? s : null;
   }, () => {}, opts.signal, 5);
-  const out = await (await fetch(sub.response_url, { headers, signal: opts.signal })).json();
+  const out = await jsonRetry("fal image result", sub.response_url, { headers, signal: opts.signal });
   const url = out.images?.[0]?.url ?? out.image?.url;
-  if (!url) throw new Error(`fal image returned nothing: ${JSON.stringify(out).slice(0, 300)}`);
+  if (!url) throw new PermanentError(`fal image returned nothing: ${JSON.stringify(out).slice(0, 300)}`);
   const rel = opts.outRel.replace(/\.\w+$/, path.extname(new URL(url).pathname) || ".png");
   await download(url, absPath(rel));
   return { path: absPath(rel), url: mediaUrl(rel) };

@@ -6,13 +6,15 @@ import { api, Badge, Button, cn, Label, Select, Spinner, Tabs } from "@/componen
 
 interface ProviderInfo { id: string; name: string; blurb: string; env: string[]; configured: boolean; models: { id: string; label: string; lastFrame: boolean; durations: number[] }[] }
 
+type Job = GeneratedVideo & { segments: { done: number; total: number } | null };
 const tone = (s: GeneratedVideo["status"]) => (s === "done" ? "final" : s === "error" ? "error" : s === "dry_run" ? "warn" : s === "cancelled" ? "neutral" : "working");
 
 export default function GeneratePage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const [concept, setConcept] = useState<Concept | null>(null);
   const [shots, setShots] = useState<Shot[]>([]);
-  const [jobs, setJobs] = useState<GeneratedVideo[]>([]);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [conc, setConc] = useState<{ remote: number; local: number } | null>(null);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [provider, setProvider] = useState("local-animatic");
   const [model, setModel] = useState("");
@@ -32,8 +34,8 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
-    const [c, j] = await Promise.all([api<{ concept: Concept; shots: Shot[] }>(`/api/concepts/${id}`), api<GeneratedVideo[]>(`/api/concepts/${id}/generate`)]);
-    setConcept(c.concept); setShots(c.shots); setJobs(j);
+    const [c, j] = await Promise.all([api<{ concept: Concept; shots: Shot[] }>(`/api/concepts/${id}`), api<{ jobs: Job[]; concurrency: { remote: number; local: number } }>(`/api/concepts/${id}/generate`)]);
+    setConcept(c.concept); setShots(c.shots); setJobs(j.jobs); setConc(j.concurrency);
   }, [id]);
   useEffect(() => {
     load();
@@ -76,6 +78,9 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
       setPreviews((p) => ({ ...p, [shotId]: r }));
     } catch (e) { setPreviews((p) => ({ ...p, [shotId]: { error: (e as Error).message } })); }
   }
+  const failedCount = (() => { const seen = new Set<string>(); let n = 0; for (const j of jobs) { if (j.type === "long_stitched") continue; const k = `${j.shot_id}:${j.type}`; if (seen.has(k)) continue; seen.add(k); if (j.status === "error" || j.status === "cancelled") n++; } return n; })();
+  async function retryAllFailed() { setBusy(true); await api(`/api/concepts/${id}/generate`, { method: "POST", json: { retry: "failed" } }); await load(); setBusy(false); }
+  async function retryOne(jobId: string) { await api(`/api/jobs/${jobId}`, { method: "POST", json: { action: "retry" } }); await load(); }
   async function cancelAll() {
     if (!confirm(`Cancel all ${activeJobs} queued/running generations?`)) return;
     setBusy(true); await api(`/api/concepts/${id}/generate`, { method: "DELETE" }); await load(); setBusy(false);
@@ -104,8 +109,14 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
         <div className="space-y-5 rounded-xl border border-ink-800 bg-ink-900 p-4">
           {activeJobs > 0 && (
             <div className="flex items-center gap-2 rounded-md border border-cue/30 bg-cue/5 p-2.5 text-xs">
-              <Spinner className="text-cue" /> <span className="flex-1">{activeJobs} generations queued/running</span>
+              <Spinner className="text-cue" /> <span className="flex-1">{activeJobs} queued/running{conc && <span className="text-ink-400"> · {provider === "local-animatic" ? conc.local : conc.remote} at a time</span>}</span>
               <Button size="sm" variant="danger" disabled={busy} onClick={cancelAll}>Cancel all</Button>
+            </div>
+          )}
+          {failedCount > 0 && (
+            <div className="flex items-center gap-2 rounded-md border border-red-400/30 bg-red-500/5 p-2.5 text-xs">
+              <span className="flex-1">{failedCount} shot{failedCount > 1 ? "s" : ""} failed or cancelled. Retry reuses finished clips and polished frames.</span>
+              <Button size="sm" disabled={busy} onClick={retryAllFailed}>Retry failed</Button>
             </div>
           )}
           <div>
@@ -252,6 +263,9 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
                                 <Badge tone={tone(j.status)}>{j.status === "dry_run" ? "dry run" : j.status}</Badge>
                                 <span className="truncate text-[11px] text-ink-400">{j.provider} · {j.model}</span>
                               </div>
+                              {(j.segments || j.attempts > 0) && (
+                                <p className="text-[11px] text-ink-400">{j.segments && <>clips {j.segments.done}/{j.segments.total}</>}{j.attempts > 0 && <> · attempt {j.attempts + (j.status === "queued" || j.status === "running" ? 1 : 0)}</>}</p>
+                              )}
                               {(j.status === "running" || j.status === "queued") && <div className="h-1 overflow-hidden rounded bg-ink-700"><div className="h-full bg-cue transition-all" style={{ width: `${j.progress * 100}%` }} /></div>}
                               {(() => { const f: string[] = JSON.parse(j.generation_params || "{}").frames ?? []; return f.length > 0 && !j.video_url ? (
                                 <div className="flex gap-1">{f.slice(0, 4).map((u) => <a key={u} href={u} target="_blank"><img src={u} alt="" className="h-10 rounded" /></a>)}</div>) : null; })()}
@@ -260,6 +274,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
                                 {j.video_url && <a href={j.video_url} download className="text-cue hover:underline">Download</a>}
                                 {j.request_url && <a href={j.request_url} target="_blank" className="text-ink-300 hover:underline">Request + keyframes</a>}
                                 {(j.status === "running" || j.status === "queued") && <button onClick={async () => { await api(`/api/jobs/${j.id}`, { method: "DELETE" }); load(); }} className="text-red-300 hover:underline">Cancel</button>}
+                                {(j.status === "error" || j.status === "cancelled" || j.status === "dry_run") && <button onClick={() => retryOne(j.id)} className="text-reel hover:underline">Retry</button>}
                               </div>
                               {j.error && <p className={cn("text-[11px]", j.status === "dry_run" ? "text-reel" : "text-red-300")}>{j.error}</p>}
                             </div>

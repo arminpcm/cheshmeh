@@ -2,7 +2,7 @@
 // Providers without an API key run in "dry run" mode: the exact request is written to disk instead.
 // Add a provider by implementing VideoProvider and appending it to PROVIDERS.
 import { createCanvas } from "@napi-rs/canvas";
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
 import path from "node:path";
 import { renderScene } from "../scene/render";
 import { encodePngs } from "./ffmpeg";
@@ -35,24 +35,67 @@ export interface VideoProvider {
   configured(): boolean;
   /** Request body that would be sent (also used for dry runs). Binary frames are referenced, not inlined. */
   describe(req: ClipRequest): unknown;
-  generate(req: ClipRequest, progress: (p: number) => void, signal?: AbortSignal): Promise<ClipResult>;
+  /** `resume` persists provider request ids in the DB so a restarted job keeps polling instead of paying twice. */
+  generate(req: ClipRequest, progress: (p: number) => void, signal?: AbortSignal, resume?: Resume): Promise<ClipResult>;
 }
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export interface Resume { get(): Record<string, any>; set(v: Record<string, unknown>): void }
+/** A failure that retrying the same request won't fix (bad request, auth, content filter, provider-reported failure). */
+export class PermanentError extends Error {}
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const dataUri = (f: FrameRef) => `data:image/png;base64,${readFileSync(f.path).toString("base64")}`;
 function snap(durations: number[], s: number) { return durations.reduce((a, b) => (Math.abs(b - s) < Math.abs(a - s) ? b : a)); }
+/** fetch with retries on network errors, 429 and 5xx (exponential backoff, honours Retry-After). */
+export async function fetchRetry(url: string, init: RequestInit = {}, tries = 5): Promise<Response> {
+  let last: unknown;
+  for (let a = 0; a < tries; a++) {
+    if (init.signal?.aborted) throw new Error("cancelled");
+    try {
+      const r = await fetch(url, init);
+      if (r.status !== 429 && r.status < 500) return r;
+      last = new Error(`HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`);
+      const ra = Number(r.headers.get("retry-after"));
+      await sleep(Number.isFinite(ra) && ra > 0 ? ra * 1000 : 2000 * 2 ** a);
+    } catch (e) {
+      if (init.signal?.aborted) throw e;
+      last = e;
+      await sleep(2000 * 2 ** a);
+    }
+  }
+  throw last instanceof Error ? last : new Error(String(last));
+}
+/** POST/GET JSON; 4xx after retries → PermanentError. */
+export async function jsonRetry(label: string, url: string, init: RequestInit = {}) {
+  const r = await fetchRetry(url, init);
+  const text = await r.text();
+  let j: unknown;
+  try { j = JSON.parse(text); } catch { j = { raw: text.slice(0, 300) }; }
+  if (!r.ok) throw new PermanentError(`${label} ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return j as any;
+}
 export async function download(url: string, out: string, headers: Record<string, string> = {}) {
-  const r = await fetch(url, { headers, redirect: "follow" });
+  const r = await fetchRetry(url, { headers, redirect: "follow" });
   if (!r.ok) throw new Error(`download failed ${r.status}`);
   mkdirSync(path.dirname(out), { recursive: true });
-  writeFileSync(out, Buffer.from(await r.arrayBuffer()));
+  const tmp = out + ".part";
+  writeFileSync(tmp, Buffer.from(await r.arrayBuffer()));
+  renameSync(tmp, out); // atomic: a half-written file never looks finished
 }
-export async function poll<T>(fn: () => Promise<T | null>, progress: (p: number) => void, signal?: AbortSignal, maxMin = 20): Promise<T> {
+/** Poll until fn returns a value. Transient errors are tolerated (up to 8 in a row); PermanentError stops immediately. */
+export async function poll<T>(fn: () => Promise<T | null>, progress: (p: number) => void, signal?: AbortSignal, maxMin = 30): Promise<T> {
   const start = Date.now();
+  let errors = 0;
   while (Date.now() - start < maxMin * 60_000) {
     if (signal?.aborted) throw new Error("cancelled");
-    const r = await fn();
-    if (r) return r;
+    try {
+      const r = await fn();
+      errors = 0;
+      if (r) return r;
+    } catch (e) {
+      if (e instanceof PermanentError || signal?.aborted || ++errors >= 8) throw e;
+    }
     progress(Math.min(0.95, (Date.now() - start) / (3 * 60_000)));
     await sleep(5000);
   }
@@ -138,17 +181,19 @@ export const runway: VideoProvider = {
     const imgs = [{ uri: r.first.url, position: "first" }, ...(r.last && m.lastFrame ? [{ uri: r.last.url, position: "last" }] : [])];
     return { endpoint: "POST https://api.dev.runwayml.com/v1/image_to_video", body: { model: m.id, promptImage: imgs, promptText: r.prompt.slice(0, 1000), ratio: r.aspect === "9:16" ? "720:1280" : "1280:720", duration: snap(m.durations, r.seconds) } };
   },
-  async generate(r, progress, signal) {
+  async generate(r, progress, signal, resume) {
     const body = this.describe(r) as { body: { promptImage: { uri: string; position: string }[] } };
     body.body.promptImage = body.body.promptImage.map((p) => ({ ...p, uri: dataUri(p.position === "first" ? r.first : r.last!) }));
     const headers = { Authorization: `Bearer ${process.env.RUNWAYML_API_SECRET}`, "X-Runway-Version": "2024-11-06", "Content-Type": "application/json" };
-    const res = await fetch("https://api.dev.runwayml.com/v1/image_to_video", { method: "POST", headers, body: JSON.stringify(body.body), signal });
-    const j = await res.json();
-    if (!res.ok) throw new Error(`Runway ${res.status}: ${JSON.stringify(j).slice(0, 300)}`);
+    let j = resume?.get() ?? {};
+    if (!j?.id) {
+      j = await jsonRetry("Runway", "https://api.dev.runwayml.com/v1/image_to_video", { method: "POST", headers, body: JSON.stringify(body.body), signal });
+      resume?.set({ id: j.id });
+    }
     signal?.addEventListener("abort", () => { fetch(`https://api.dev.runwayml.com/v1/tasks/${j.id}`, { method: "DELETE", headers }).catch(() => {}); });
     const task = await poll(async () => {
-      const t = await (await fetch(`https://api.dev.runwayml.com/v1/tasks/${j.id}`, { headers, signal })).json();
-      if (t.status === "FAILED") throw new Error(`Runway failed: ${t.failure ?? "unknown"}`);
+      const t = await jsonRetry("Runway task", `https://api.dev.runwayml.com/v1/tasks/${j.id}`, { headers, signal });
+      if (t.status === "FAILED") throw new PermanentError(`Runway failed: ${t.failure ?? "unknown"}`);
       return t.status === "SUCCEEDED" ? t : null;
     }, progress, signal);
     await download(task.output[0], r.outPath);
@@ -174,15 +219,17 @@ export const luma: VideoProvider = {
     if (r.last) kf.frame1 = { type: "image", url: publicUrl(r.last.url) ?? r.last.url };
     return { endpoint: "POST https://api.lumalabs.ai/dream-machine/v1/generations", body: { prompt: r.prompt, model: r.model, keyframes: kf, aspect_ratio: r.aspect, duration: `${snap([5, 9], r.seconds)}s`, loop: false } };
   },
-  async generate(r, progress, signal) {
+  async generate(r, progress, signal, resume) {
     const { body } = this.describe(r) as { body: unknown };
     const headers = { authorization: `Bearer ${process.env.LUMAAI_API_KEY}`, "content-type": "application/json", accept: "application/json" };
-    const res = await fetch("https://api.lumalabs.ai/dream-machine/v1/generations", { method: "POST", headers, body: JSON.stringify(body), signal });
-    const j = await res.json();
-    if (!res.ok) throw new Error(`Luma ${res.status}: ${JSON.stringify(j).slice(0, 300)}`);
+    let j = resume?.get() ?? {};
+    if (!j?.id) {
+      j = await jsonRetry("Luma", "https://api.lumalabs.ai/dream-machine/v1/generations", { method: "POST", headers, body: JSON.stringify(body), signal });
+      resume?.set({ id: j.id });
+    }
     const g = await poll(async () => {
-      const t = await (await fetch(`https://api.lumalabs.ai/dream-machine/v1/generations/${j.id}`, { headers, signal })).json();
-      if (t.state === "failed") throw new Error(`Luma failed: ${t.failure_reason ?? "unknown"}`);
+      const t = await jsonRetry("Luma status", `https://api.lumalabs.ai/dream-machine/v1/generations/${j.id}`, { headers, signal });
+      if (t.state === "failed") throw new PermanentError(`Luma failed: ${t.failure_reason ?? "unknown"}`);
       return t.state === "completed" ? t : null;
     }, progress, signal);
     await download(g.assets.video, r.outPath);
@@ -208,22 +255,24 @@ export const veo: VideoProvider = {
     if (r.last) inst.lastFrame = { bytesBase64Encoded: `<${r.last.url}>`, mimeType: "image/png" };
     return { endpoint: `POST https://generativelanguage.googleapis.com/v1beta/models/${r.model}:predictLongRunning`, body: { instances: [inst], parameters: { aspectRatio: r.aspect, durationSeconds: snap([4, 6, 8], r.seconds) } } };
   },
-  async generate(r, progress, signal) {
+  async generate(r, progress, signal, resume) {
     const base = "https://generativelanguage.googleapis.com/v1beta";
     const headers = { "x-goog-api-key": process.env.GEMINI_API_KEY!, "Content-Type": "application/json" };
     const b64 = (f: FrameRef) => readFileSync(f.path).toString("base64");
     const inst: Record<string, unknown> = { prompt: r.prompt, image: { bytesBase64Encoded: b64(r.first), mimeType: "image/png" } };
     if (r.last) inst.lastFrame = { bytesBase64Encoded: b64(r.last), mimeType: "image/png" };
-    const res = await fetch(`${base}/models/${r.model}:predictLongRunning`, { method: "POST", headers, signal, body: JSON.stringify({ instances: [inst], parameters: { aspectRatio: r.aspect, durationSeconds: snap([4, 6, 8], r.seconds) } }) });
-    const op = await res.json();
-    if (!res.ok) throw new Error(`Veo ${res.status}: ${JSON.stringify(op).slice(0, 300)}`);
+    let op = resume?.get() ?? {};
+    if (!op?.name) {
+      op = await jsonRetry("Veo", `${base}/models/${r.model}:predictLongRunning`, { method: "POST", headers, signal, body: JSON.stringify({ instances: [inst], parameters: { aspectRatio: r.aspect, durationSeconds: snap([4, 6, 8], r.seconds) } }) });
+      resume?.set({ name: op.name });
+    }
     const done = await poll(async () => {
-      const s = await (await fetch(`${base}/${op.name}`, { headers, signal })).json();
-      if (s.error) throw new Error(`Veo failed: ${s.error.message}`);
+      const s = await jsonRetry("Veo status", `${base}/${op.name}`, { headers, signal });
+      if (s.error) throw new PermanentError(`Veo failed: ${s.error.message}`);
       return s.done ? s : null;
     }, progress, signal);
     const uri = done.response?.generateVideoResponse?.generatedSamples?.[0]?.video?.uri;
-    if (!uri) throw new Error("Veo returned no video (possibly filtered)");
+    if (!uri) throw new PermanentError("Veo returned no video (possibly filtered)");
     await download(uri, r.outPath, { "x-goog-api-key": process.env.GEMINI_API_KEY! });
     return { kind: "video", path: r.outPath, remoteUrl: uri, raw: done };
   },
@@ -259,7 +308,7 @@ export const fal: VideoProvider = {
     if (r.last) body.tail_image_url = r.last.url;
     return { endpoint: `POST https://queue.fal.run/${r.model}`, body };
   },
-  async generate(r, progress, signal) {
+  async generate(r, progress, signal, resume) {
     const { body } = this.describe(r) as { body: Record<string, unknown> };
     // swap /api/media URLs for inline data URIs (fal accepts data URIs)
     if (r.model === FAL_V4) {
@@ -271,20 +320,23 @@ export const fal: VideoProvider = {
       if (r.last) body.tail_image_url = dataUri(r.last);
     }
     const headers = { Authorization: `Key ${process.env.FAL_KEY}`, "Content-Type": "application/json" };
-    const res = await fetch(`${process.env.FAL_QUEUE_URL || "https://queue.fal.run"}/${r.model}`, { method: "POST", headers, body: JSON.stringify(body), signal });
-    const sub = await res.json();
-    if (!res.ok) throw new Error(`fal ${res.status}: ${JSON.stringify(sub).slice(0, 300)}`);
+    let sub = resume?.get() ?? {};
+    if (!sub?.status_url) {
+      const r0 = await jsonRetry("fal", `${process.env.FAL_QUEUE_URL || "https://queue.fal.run"}/${r.model}`, { method: "POST", headers, body: JSON.stringify(body), signal });
+      sub = { request_id: r0.request_id, status_url: r0.status_url, response_url: r0.response_url, cancel_url: r0.cancel_url };
+      resume?.set(sub);
+    }
     // best-effort: also cancel on fal's side so cancelled jobs stop billing
     signal?.addEventListener("abort", () => { if (sub.cancel_url) fetch(sub.cancel_url, { method: "PUT", headers }).catch(() => {}); });
     // use status_url / response_url exactly as returned (rebuilding them from the model path returns 405)
     await poll(async () => {
-      const s = await (await fetch(sub.status_url, { headers, signal })).json();
-      if (s.status === "FAILED" || s.error) throw new Error(`fal failed: ${JSON.stringify(s).slice(0, 300)}`);
+      const s = await jsonRetry("fal status", sub.status_url, { headers, signal });
+      if (s.status === "FAILED" || s.error) throw new PermanentError(`fal failed: ${JSON.stringify(s).slice(0, 300)}`);
       return s.status === "COMPLETED" ? s : null;
     }, progress, signal);
-    const out = await (await fetch(sub.response_url, { headers, signal })).json();
+    const out = await jsonRetry("fal result", sub.response_url, { headers, signal });
     const url = out.video?.url;
-    if (!url) throw new Error(`fal returned no video: ${JSON.stringify(out).slice(0, 300)}`);
+    if (!url) throw new PermanentError(`fal returned no video: ${JSON.stringify(out).slice(0, 300)}`);
     await download(url, r.outPath);
     return { kind: "video", path: r.outPath, remoteUrl: url, raw: out };
   },

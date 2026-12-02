@@ -52,6 +52,18 @@ function open() {
   `);
   const cols = (d.prepare(`PRAGMA table_info(shots)`).all() as { name: string }[]).map((c) => c.name);
   if (!cols.includes("rendered_code")) d.exec(`ALTER TABLE shots ADD COLUMN rendered_code TEXT`);
+  const vcols = (d.prepare(`PRAGMA table_info(generated_videos)`).all() as { name: string }[]).map((c) => c.name);
+  if (!vcols.includes("attempts")) d.exec(`ALTER TABLE generated_videos ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`);
+  d.exec(`
+  CREATE TABLE IF NOT EXISTS video_segments (
+    id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES generated_videos(id) ON DELETE CASCADE,
+    idx INTEGER NOT NULL, t0 REAL NOT NULL, t1 REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',      -- pending | submitted | done | error
+    remote TEXT NOT NULL DEFAULT '{}',          -- provider request ids/urls so polling can resume after a restart
+    out_path TEXT, remote_url TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(job_id, idx)
+  );`);
   return d;
 }
 
@@ -74,7 +86,7 @@ export interface ShotVersion { id: string; shot_id: string; label: string; narra
 export interface GeneratedVideo {
   id: string; concept_id: string; shot_id: string | null; type: "long_segment" | "short" | "long_stitched";
   provider: string; model: string; video_url: string | null; request_url: string | null; generation_params: string;
-  status: "queued" | "running" | "done" | "error" | "dry_run" | "cancelled"; progress: number; error: string | null; batch_id: string | null;
+  status: "queued" | "running" | "done" | "error" | "dry_run" | "cancelled"; progress: number; error: string | null; batch_id: string | null; attempts: number;
   created_at: string; updated_at: string;
 }
 
@@ -169,12 +181,37 @@ export const videos = {
     return this.get(id)!;
   },
   update(id: string, patch: Partial<GeneratedVideo>) {
-    const allowed = ["video_url", "request_url", "generation_params", "status", "progress", "error", "model"] as const;
+    const allowed = ["video_url", "request_url", "generation_params", "status", "progress", "error", "model", "attempts"] as const;
     const keys = allowed.filter((k) => k in patch);
     if (keys.length) db.prepare(`UPDATE generated_videos SET ${keys.map((k) => `${k}=@${k}`).join(",")}, updated_at=datetime('now') WHERE id=@id`).run({ ...pick(patch, keys), id });
     return this.get(id);
   },
   remove(id: string) { db.prepare(`DELETE FROM generated_videos WHERE id=?`).run(id); },
+  active() { return db.prepare(`SELECT * FROM generated_videos WHERE status IN ('queued','running') ORDER BY created_at`).all() as GeneratedVideo[]; },
+};
+
+export interface VideoSegment {
+  id: string; job_id: string; idx: number; t0: number; t1: number;
+  status: "pending" | "submitted" | "done" | "error"; remote: string; out_path: string | null; remote_url: string | null;
+  error: string | null; attempts: number; updated_at: string;
+}
+export const segments = {
+  byJob(jobId: string) { return db.prepare(`SELECT * FROM video_segments WHERE job_id=? ORDER BY idx`).all(jobId) as VideoSegment[]; },
+  ensure(jobId: string, idx: number, t0: number, t1: number): VideoSegment {
+    db.prepare(`INSERT OR IGNORE INTO video_segments (id,job_id,idx,t0,t1) VALUES (?,?,?,?,?)`).run(newId(), jobId, idx, t0, t1);
+    return db.prepare(`SELECT * FROM video_segments WHERE job_id=? AND idx=?`).get(jobId, idx) as VideoSegment;
+  },
+  update(id: string, patch: Partial<VideoSegment>) {
+    const allowed = ["status", "remote", "out_path", "remote_url", "error", "attempts"] as const;
+    const keys = allowed.filter((k) => k in patch);
+    if (keys.length) db.prepare(`UPDATE video_segments SET ${keys.map((k) => `${k}=@${k}`).join(",")}, updated_at=datetime('now') WHERE id=@id`).run({ ...pick(patch, keys), id });
+  },
+  /** done/total per job, for a list of job ids */
+  summary(jobIds: string[]): Record<string, { done: number; total: number }> {
+    if (!jobIds.length) return {};
+    const rows = db.prepare(`SELECT job_id, SUM(status='done') done, COUNT(*) total FROM video_segments WHERE job_id IN (${jobIds.map(() => "?").join(",")}) GROUP BY job_id`).all(...jobIds) as { job_id: string; done: number; total: number }[];
+    return Object.fromEntries(rows.map((r) => [r.job_id, { done: r.done, total: r.total }]));
+  },
 };
 
 export const settings = {

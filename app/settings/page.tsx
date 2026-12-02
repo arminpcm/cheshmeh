@@ -51,6 +51,12 @@ export default function SettingsPage() {
       </section>
 
       <section>
+        <Label hint="remote API jobs run in parallel; the local animatic always uses 2">Parallel video generations</Label>
+        <Input type="number" min={1} max={64} defaultValue={s.settings["video.concurrency"] ?? "8"} className="w-32" onBlur={(e) => save({ "video.concurrency": String(Math.max(1, Math.min(64, Number(e.target.value) || 8))) })} />
+        <p className="mt-1 text-xs text-ink-400">Each shot is one job; fal/Runway mostly wait on the provider, so 8–16 is fine. Lower it if you hit your provider&apos;s rate limit (those are retried automatically).</p>
+      </section>
+
+      <section>
         <Label>Video models</Label>
         <div className="space-y-2">
           {s.providers.map((p) => (

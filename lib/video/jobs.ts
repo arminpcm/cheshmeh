@@ -1,13 +1,13 @@
 // Generation jobs: per-shot long segments, per-shot shorts, and stitching. Runs in-process (local app).
 import { existsSync, renameSync } from "node:fs";
 import path from "node:path";
-import { concepts, newId, shots, videos, type Concept, type GeneratedVideo, type Shot } from "../db";
+import { concepts, newId, segments, shots, videos, type Concept, type GeneratedVideo, type Shot } from "../db";
 import { absPath, mediaUrl, saveMedia } from "../media";
 import { getRenderer, frameSize } from "../render";
 import { settings } from "../db";
 import { shortScript } from "../ai/tasks";
 import { concat, writeJson } from "./ffmpeg";
-import { getProvider, type ClipRequest, type FrameRef } from "./providers";
+import { getProvider, PermanentError, type ClipRequest, type FrameRef } from "./providers";
 import { polishConfigured, polishFrame } from "./stylize";
 
 export interface GenOptions {
@@ -31,16 +31,77 @@ export const DEFAULT_LOOK =
   "The keyframes come from a rough blocky sketch of the scene: use them only for WHERE things are (layout, camera, positions, motion path, colors). " +
   "Never reproduce a blocky, faceted, low-poly or untextured look — every object must read as a finished, detailed 3D object.";
 
-type Task = () => Promise<void>;
-const g = globalThis as unknown as { __vidQ?: { running: number; q: Task[]; aborts: Map<string, AbortController> } };
-const Q = g.__vidQ ?? (g.__vidQ = { running: 0, q: [] as Task[], aborts: new Map<string, AbortController>() });
-const MAX = Number(process.env.VIDEO_CONCURRENCY ?? 2);
+type Pool = "remote" | "local";
+type Task = { run: () => Promise<void>; pool: Pool };
+const g = globalThis as unknown as { __vidQ2?: QState };
+type QState = { running: Record<Pool, number>; q: Task[]; aborts: Map<string, AbortController>; resumed?: boolean };
+const Q: QState = g.__vidQ2 ?? (g.__vidQ2 = { running: { remote: 0, local: 0 }, q: [], aborts: new Map() });
+
+/** Remote API jobs mostly wait on the provider, so run many at once; the local animatic is CPU-bound. */
+export function concurrency(pool: Pool) {
+  if (pool === "local") return Number(process.env.LOCAL_VIDEO_CONCURRENCY ?? 2);
+  return Math.max(1, Number(settings.get("video.concurrency") ?? process.env.VIDEO_CONCURRENCY ?? 8));
+}
 function pump() {
-  while (Q.running < MAX && Q.q.length) {
-    const t = Q.q.shift()!;
-    Q.running++;
-    t().catch(() => {}).finally(() => { Q.running--; pump(); });
+  for (let k = 0; k < Q.q.length; k++) {
+    const t = Q.q[k];
+    if (Q.running[t.pool] >= concurrency(t.pool)) continue;
+    Q.q.splice(k--, 1);
+    Q.running[t.pool]++;
+    t.run().catch(() => {}).finally(() => { Q.running[t.pool]--; pump(); });
   }
+}
+const MAX_AUTO_RETRIES = 2;
+
+/** Queue (or re-queue) a job. The job's options live in generation_params, so this also works after a restart. */
+function enqueue(jobId: string, delayMs = 0) {
+  const j = videos.get(jobId);
+  if (!j) return;
+  const opts = JSON.parse(j.generation_params || "{}") as GenOptions;
+  const ac = new AbortController();
+  Q.aborts.get(jobId)?.abort();
+  Q.aborts.set(jobId, ac);
+  const push = () => {
+    if (ac.signal.aborted) return;
+    Q.q.push({ pool: j.provider === "local-animatic" ? "local" : "remote", run: () => runShotJob(jobId, opts, ac.signal).finally(() => { if (Q.aborts.get(jobId) === ac) Q.aborts.delete(jobId); }) });
+    pump();
+  };
+  if (delayMs) setTimeout(push, delayMs); else push();
+}
+
+/** On server start: jobs left queued/running by a previous process are resumed (finished clips and accepted provider requests are reused). */
+export function resumeInterrupted() {
+  if (Q.resumed) return;
+  Q.resumed = true;
+  for (const j of videos.active()) {
+    if (j.type === "long_stitched") { videos.update(j.id, { status: "error", error: "interrupted — stitch again" }); continue; }
+    videos.update(j.id, { status: "queued" });
+    enqueue(j.id);
+  }
+}
+
+/** Retry jobs (manually). Keeps the same job folder, so finished clips and polished frames are reused. */
+export function retryJobs(ids: string[]) {
+  let n = 0;
+  for (const id of ids) {
+    const j = videos.get(id);
+    if (!j || j.type === "long_stitched" || !["error", "cancelled", "dry_run"].includes(j.status)) continue;
+    for (const sg of segments.byJob(id)) if (sg.status !== "done") segments.update(sg.id, { status: "pending", remote: sg.status === "error" ? "{}" : sg.remote, error: null });
+    videos.update(id, { status: "queued", error: null, progress: 0, attempts: 0 });
+    enqueue(id);
+    n++;
+  }
+  return n;
+}
+/** Retry the latest failed/cancelled job of each shot (per type) for a concept. */
+export function retryFailed(conceptId: string, type?: "long_segment" | "short") {
+  const latest = new Map<string, GeneratedVideo>();
+  for (const j of videos.byConcept(conceptId)) {
+    if (j.type === "long_stitched" || (type && j.type !== type)) continue;
+    const key = `${j.shot_id}:${j.type}`;
+    if (!latest.has(key)) latest.set(key, j);
+  }
+  return retryJobs([...latest.values()].filter((j) => j.status === "error" || j.status === "cancelled").map((j) => j.id));
 }
 
 export function startGeneration(conceptId: string, opts: GenOptions) {
@@ -56,12 +117,7 @@ export function startGeneration(conceptId: string, opts: GenOptions) {
       provider: provider.id, model: modelId, batch_id: batch,
       generation_params: JSON.stringify({ ...opts, model: modelId }),
     }));
-  for (const j of jobs) {
-    const ac = new AbortController();
-    Q.aborts.set(j.id, ac);
-    Q.q.push(() => runShotJob(j.id, opts, ac.signal).finally(() => Q.aborts.delete(j.id)));
-  }
-  pump();
+  for (const j of jobs) enqueue(j.id);
   return { batch, jobs };
 }
 
@@ -79,6 +135,7 @@ export function cancelAll(conceptId: string): number {
 }
 
 async function renderFrame(code: string, t: number, aspect: string, rel: string): Promise<FrameRef> {
+  if (existsSync(absPath(rel))) return { url: mediaUrl(rel), path: absPath(rel) };
   const buf = await getRenderer(settings.get("render.renderer")).render(code, t, frameSize(aspect, 1280));
   const url = saveMedia(rel, buf);
   return { url, path: absPath(rel) };
@@ -148,7 +205,8 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
       for (let k = 0; k < keys.length; k++) {
         if (signal.aborted) return;
         videos.update(jobId, { progress: 0.03 + (0.12 * k) / keys.length });
-        const polished = await polishFrame({
+        const cached = [".png", ".jpg", ".jpeg", ".webp"].map((x) => `${dir}/kf-${keys[k]}-3d${x}`).find((rel) => existsSync(absPath(rel)));
+        const polished = cached ? { url: mediaUrl(cached), path: absPath(cached) } : await polishFrame({
           frame: frames.get(keys[k])!, refs: anchor ? [anchor] : [], scene: `${shot.narrative}${concept.style ? ` Style: ${concept.style}.` : ""}`,
           instructions: opts.polishPrompt, model: opts.polishModel, outRel: `${dir}/kf-${keys[k]}-3d.png`, signal,
         });
@@ -179,10 +237,26 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
       return;
     }
     videos.update(jobId, { request_url: requestUrl });
+    // Each clip is a tracked segment: finished ones are skipped, accepted provider requests are resumed, failures are recorded.
     const outs: string[] = [];
     for (let i = 0; i < reqs.length; i++) {
-      const res = await provider.generate(reqs[i], (p) => videos.update(jobId, { progress: 0.05 + (0.9 * (i + p)) / reqs.length }), signal);
-      outs.push(res.path);
+      const sg = segments.ensure(jobId, i, reqs[i].t0, reqs[i].t1);
+      if (sg.status === "done" && sg.out_path && existsSync(sg.out_path)) { outs.push(sg.out_path); continue; }
+      segments.update(sg.id, { attempts: sg.attempts + 1, status: JSON.parse(sg.remote || "{}") && sg.remote !== "{}" ? "submitted" : "pending", error: null });
+      let remote = JSON.parse(sg.remote || "{}");
+      try {
+        const res = await provider.generate(reqs[i], (p) => videos.update(jobId, { progress: 0.15 + (0.8 * (i + p)) / reqs.length }), signal, {
+          get: () => remote,
+          set: (v) => { remote = v; segments.update(sg.id, { remote: JSON.stringify(v), status: "submitted" }); },
+        });
+        segments.update(sg.id, { status: "done", out_path: res.path, remote_url: res.remoteUrl ?? null });
+        outs.push(res.path);
+      } catch (e) {
+        if (signal.aborted) throw e;
+        // a provider-reported failure needs a fresh request next time; a network blip can keep polling the same one
+        segments.update(sg.id, { status: "error", error: (e as Error).message, remote: e instanceof PermanentError ? "{}" : JSON.stringify(remote) });
+        throw e;
+      }
     }
     if (signal.aborted) return;
     const final = absPath(`${dir}/${isShort ? "short" : "segment"}.mp4`);
@@ -191,7 +265,14 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
     videos.update(jobId, { status: "done", progress: 1, video_url: mediaUrl(path.relative(absPath(""), final)), error: null });
   } catch (e) {
     if (signal.aborted || videos.get(jobId)?.status === "cancelled") return;
-    videos.update(jobId, { status: "error", error: (e as Error).message });
+    const attempts = (videos.get(jobId)?.attempts ?? 0) + 1;
+    const transient = !(e instanceof PermanentError);
+    if (transient && attempts <= MAX_AUTO_RETRIES) {
+      videos.update(jobId, { status: "queued", attempts, error: `retrying (attempt ${attempts + 1}) after: ${(e as Error).message}`.slice(0, 500) });
+      enqueue(jobId, 15_000 * attempts);
+      return;
+    }
+    videos.update(jobId, { status: "error", attempts, error: (e as Error).message });
   }
 }
 

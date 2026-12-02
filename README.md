@@ -43,6 +43,16 @@ npm run dev          # http://localhost:3000
    * **Shorts:** each shot becomes a standalone 9:16 clip (default 25s, adjustable). Claude condenses the
      beat into hook → idea → payoff, and the keyframes are re-rendered vertically from the same SceneScript.
 
+## Reliability
+
+* **Parallelism:** remote providers run 8 shots at once by default (Settings → *Parallel video generations*). The local animatic runs 2 at a time because it uses your CPU.
+* **Tracking:** every clip of every job is a row in `video_segments` with its status, provider request IDs, output file, attempts and error. `generated_videos` holds the job status and attempt count.
+* **Automatic retries:** network errors, HTTP 429 and 5xx responses are retried with backoff, and polling tolerates temporary outages. Jobs that fail for such transient reasons are re-queued up to 2 times. A provider-reported failure (bad request, content filter) is not retried automatically.
+* **Manual retry:** use **Retry** on a job or **Retry failed** for all failed and cancelled shots. A retry reuses finished clips and polished keyframes, and keeps polling a provider request that was still running, so nothing is paid for twice.
+* **Restart-safe:** `instrumentation.ts` resumes queued and running jobs when the server starts. Accepted provider requests continue to be polled, not resubmitted.
+* **Cancel all** stops every job and cancels it on fal and Runway as well.
+* `FAL_QUEUE_URL` can point the fal adapters at a local fake server for testing.
+
 ## SceneScript (the source of truth)
 
 ```
