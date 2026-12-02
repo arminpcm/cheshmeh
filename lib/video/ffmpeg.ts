@@ -28,14 +28,51 @@ export function encodePngs(frames: AsyncIterable<Buffer>, fps: number, out: stri
   return run(["-f", "image2pipe", "-framerate", String(fps), "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-r", "24", "-movflags", "+faststart", out], frames);
 }
 
-/** Concatenate clips (any size/codec) into one mp4 normalised to w×h @24fps. */
+export const FFPROBE = () => process.env.FFPROBE_PATH || (process.env.FFMPEG_PATH ? process.env.FFMPEG_PATH.replace(/ffmpeg(\.exe)?$/, "ffprobe$1") : "ffprobe");
+
+/** Video duration (seconds) and whether the file has an audio stream. */
+export function probe(file: string): Promise<{ duration: number; hasAudio: boolean }> {
+  return new Promise((resolve, reject) => {
+    const p = spawn(FFPROBE(), ["-v", "error", "-show_entries", "stream=codec_type,duration:format=duration", "-of", "json", file]);
+    let out = "", err = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (err += d));
+    p.on("error", (e) => reject(new Error(`ffprobe not available (${e.message}). Install ffmpeg or set FFPROBE_PATH.`)));
+    p.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`ffprobe failed on ${file}: ${err.slice(-300)}`));
+      const j = JSON.parse(out || "{}");
+      const streams: { codec_type: string; duration?: string }[] = j.streams ?? [];
+      const v = streams.find((s) => s.codec_type === "video");
+      const duration = Number(v?.duration) || Number(j.format?.duration) || 0;
+      resolve({ duration, hasAudio: streams.some((s) => s.codec_type === "audio") });
+    });
+  });
+}
+
+/**
+ * Concatenate clips (any size/codec) into one mp4 normalised to w×h @24fps.
+ * Audio is kept: every clip's audio is resampled to 48 kHz stereo and padded/trimmed to that clip's video length
+ * (so it never drifts out of sync); clips without audio get matching silence. If no clip has audio, output is video-only.
+ */
 export async function concat(files: string[], out: string, w: number, h: number) {
   if (!files.length) throw new Error("nothing to concat");
   mkdirSync(path.dirname(out), { recursive: true });
+  const info = await Promise.all(files.map(probe));
+  const withAudio = info.some((x) => x.hasAudio);
   const inputs = files.flatMap((f) => ["-i", f]);
-  const norm = files.map((_, i) => `[${i}:v]scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p[v${i}]`).join(";");
-  const chain = files.map((_, i) => `[v${i}]`).join("") + `concat=n=${files.length}:v=1:a=0[out]`;
-  await run([...inputs, "-filter_complex", `${norm};${chain}`, "-map", "[out]", "-c:v", "libx264", "-preset", "veryfast", "-movflags", "+faststart", out]);
+  const parts: string[] = [];
+  files.forEach((_, i) => {
+    const d = info[i].duration.toFixed(3);
+    parts.push(`[${i}:v]scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p,trim=duration=${d},setpts=PTS-STARTPTS[v${i}]`);
+    if (withAudio) {
+      parts.push(info[i].hasAudio
+        ? `[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration=${d},asetpts=PTS-STARTPTS[a${i}]`
+        : `anullsrc=r=48000:cl=stereo,atrim=duration=${d},aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
+    }
+  });
+  const chain = files.map((_, i) => (withAudio ? `[v${i}][a${i}]` : `[v${i}]`)).join("") + `concat=n=${files.length}:v=1:a=${withAudio ? 1 : 0}[outv]${withAudio ? "[outa]" : ""}`;
+  const maps = withAudio ? ["-map", "[outv]", "-map", "[outa]", "-c:a", "aac", "-b:a", "192k"] : ["-map", "[outv]"];
+  await run([...inputs, "-filter_complex", `${parts.join(";")};${chain}`, ...maps, "-c:v", "libx264", "-preset", "veryfast", "-movflags", "+faststart", out]);
 }
 
 export function writeJson(file: string, data: unknown) {

@@ -79,6 +79,9 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
     } catch (e) { setPreviews((p) => ({ ...p, [shotId]: { error: (e as Error).message } })); }
   }
   const failedCount = (() => { const seen = new Set<string>(); let n = 0; for (const j of jobs) { if (j.type === "long_stitched") continue; const k = `${j.shot_id}:${j.type}`; if (seen.has(k)) continue; seen.add(k); if (j.status === "error" || j.status === "cancelled") n++; } return n; })();
+  async function reveal(url?: string) {
+    try { await api("/api/reveal", { method: "POST", json: { url } }); } catch (e) { alert((e as Error).message); }
+  }
   async function retryAllFailed() { setBusy(true); await api(`/api/concepts/${id}/generate`, { method: "POST", json: { retry: "failed" } }); await load(); setBusy(false); }
   async function retryOne(jobId: string) { await api(`/api/jobs/${jobId}`, { method: "POST", json: { action: "retry" } }); await load(); }
   async function cancelAll() {
@@ -101,7 +104,10 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
           <h1 className="mt-1 text-2xl font-semibold tracking-tight">Generate · {concept.title}</h1>
           <p className="mt-1 text-sm text-ink-400">{finals.length}/{shots.length} shots final · {Math.round(shots.reduce((a, s) => a + s.duration_seconds, 0))}s total</p>
         </div>
-        {finals.length < shots.length && <Badge tone="warn">{shots.length - finals.length} shots still draft</Badge>}
+        <div className="flex items-center gap-2">
+          {finals.length < shots.length && <Badge tone="warn">{shots.length - finals.length} shots still draft</Badge>}
+          <Button size="sm" variant="outline" onClick={() => reveal(`/api/media/${id}/videos`)}>Open videos folder</Button>
+        </div>
       </div>
 
       <div className="grid gap-6 lg:grid-cols-[340px_1fr]">
@@ -216,6 +222,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
                   {j.video_url ? <video src={j.video_url} controls className="w-full rounded-lg bg-black" /> : <Badge tone={tone(j.status)}>{j.status}</Badge>}
                   <div className="mt-2 flex items-center gap-3 text-xs">
                     {j.video_url && <a href={j.video_url} download className="text-cue hover:underline">Download mp4</a>}
+                    {j.video_url && <button onClick={() => reveal(j.video_url!)} className="text-cue hover:underline">Show in Finder</button>}
                     {j.error && <span className="text-reel">{j.error}</span>}
                     <span className="ml-auto text-ink-400">{new Date(j.created_at + "Z").toLocaleString()}</span>
                   </div>
@@ -272,6 +279,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
                               {j.video_url && <video src={j.video_url} controls preload="metadata" className={cn("rounded bg-black", type === "short" ? "h-48" : "w-full max-w-xs")} />}
                               <div className="flex flex-wrap gap-3 text-[11px]">
                                 {j.video_url && <a href={j.video_url} download className="text-cue hover:underline">Download</a>}
+                                {j.video_url && <button onClick={() => reveal(j.video_url!)} className="text-cue hover:underline">Show in Finder</button>}
                                 {j.request_url && <a href={j.request_url} target="_blank" className="text-ink-300 hover:underline">Request + keyframes</a>}
                                 {(j.status === "running" || j.status === "queued") && <button onClick={async () => { await api(`/api/jobs/${j.id}`, { method: "DELETE" }); load(); }} className="text-red-300 hover:underline">Cancel</button>}
                                 {(j.status === "error" || j.status === "cancelled" || j.status === "dry_run") && <button onClick={() => retryOne(j.id)} className="text-reel hover:underline">Retry</button>}
