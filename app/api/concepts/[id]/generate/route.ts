@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { segments, videos } from "@/lib/db";
-import { cancelAll, concurrency, resumeInterrupted, retryFailed, startGeneration } from "@/lib/video/jobs";
+import { cancelAll, concurrency, resumeInterrupted, retryFailed, startGeneration, startSummaryShort } from "@/lib/video/jobs";
 
 type P = { params: Promise<{ id: string }> };
 
@@ -22,6 +22,7 @@ export async function POST(req: Request, { params }: P) {
   const b = await req.json();
   try {
     if (b.retry === "failed") return NextResponse.json({ retried: retryFailed(id, b.type) });
+    if (b.type === "summary_short") return NextResponse.json(startSummaryShort(id, b));
     return NextResponse.json(startGeneration(id, b));
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 400 });

@@ -84,7 +84,7 @@ export interface Shot {
 }
 export interface ShotVersion { id: string; shot_id: string; label: string; narrative: string; compact_code: string; camera_notes: string; frames: string; created_at: string }
 export interface GeneratedVideo {
-  id: string; concept_id: string; shot_id: string | null; type: "long_segment" | "short" | "long_stitched";
+  id: string; concept_id: string; shot_id: string | null; type: "long_segment" | "short" | "long_stitched" | "summary_short";
   provider: string; model: string; video_url: string | null; request_url: string | null; generation_params: string;
   status: "queued" | "running" | "done" | "error" | "dry_run" | "cancelled"; progress: number; error: string | null; batch_id: string | null; attempts: number;
   created_at: string; updated_at: string;

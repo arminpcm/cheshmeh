@@ -19,7 +19,8 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   const [provider, setProvider] = useState("local-animatic");
   const [model, setModel] = useState("");
   const [mode, setMode] = useState<"long" | "short">("long");
-  const [shortSeconds, setShortSeconds] = useState(25);
+  const [shortSeconds, setShortSeconds] = useState(30);
+  const [shortSource, setShortSource] = useState<"remix" | "generate">("remix");
   const [kfMode, setKfMode] = useState<"via-mid" | "first-last">("via-mid");
   const [captions, setCaptions] = useState(true);
   const [scope, setScope] = useState<"all" | "final" | "selected">("all");
@@ -64,6 +65,12 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   const typeKey = mode === "long" ? "long_segment" : "short";
   const lastOf = (id: string) => jobs.find((j) => j.shot_id === id && j.type === typeKey);
 
+  async function makeSummaryShort() {
+    setBusy(true);
+    await api("/api/settings", { method: "POST", json: { "video.provider": provider, "video.look": look } });
+    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type: "summary_short", provider, model, seconds: shortSeconds, source: shortSource, captions, look, polish, polishModel, polishPrompt } });
+    await load(); setBusy(false);
+  }
   async function start(type: "long" | "short") {
     setBusy(true);
     await api("/api/settings", { method: "POST", json: { "video.provider": provider, "video.look": look, "video.polish": polish ? "1" : "0", "video.polishModel": polishModel, "video.polishPrompt": polishPrompt } });
@@ -92,6 +99,8 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
 
   const latest = (shotId: string, type: GeneratedVideo["type"]) => jobs.find((j) => j.shot_id === shotId && j.type === type);
   const stitched = jobs.filter((j) => j.type === "long_stitched");
+  const summaries = jobs.filter((j) => j.type === "summary_short");
+  const legacyShorts = jobs.some((j) => j.type === "short");
   const segDone = shots.filter((s) => jobs.some((j) => j.shot_id === s.id && j.type === "long_segment" && j.status === "done")).length;
 
   if (!concept) return <div className="grid h-96 place-items-center"><Spinner /></div>;
@@ -201,19 +210,68 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
             </div>
           ) : (
             <div className="space-y-3">
+              <p className="text-xs text-ink-400">One vertical short for the whole video: Claude picks ~6 beats (a hook, the key steps in order, a payoff), each built from one shot, captioned and cut together.</p>
               <div>
                 <Label hint={`${shortSeconds}s`}>Short length</Label>
-                <input type="range" min={10} max={60} step={1} value={shortSeconds} onChange={(e) => setShortSeconds(Number(e.target.value))} className="w-full accent-[#f5b841]" />
+                <input type="range" min={15} max={60} step={5} value={shortSeconds} onChange={(e) => setShortSeconds(Number(e.target.value))} className="w-full accent-[#f5b841]" />
               </div>
-              <label className="flex items-center gap-2 text-xs text-ink-300"><input type="checkbox" checked={captions} onChange={(e) => setCaptions(e.target.checked)} className="accent-[#4cc9f0]" /> Burn captions (local animatic)</label>
-              <p className="text-xs text-ink-400">Each shot becomes a standalone 9:16 short: Claude condenses the beat into hook → idea → payoff; keyframes are re-rendered vertically from the same SceneScript.</p>
-              <Button variant="primary" className="w-full" disabled={busy || !targetShots.length} onClick={() => start("short")}>{scope === "selected" ? "Redo" : "Generate"} {targetShots.length} shorts</Button>
+              <div>
+                <Label>Visuals</Label>
+                <Tabs value={shortSource} onChange={setShortSource} items={[{ id: "remix", label: "Remix finished clips" }, { id: "generate", label: "Generate new 9:16" }]} />
+                <p className="mt-1 text-[11px] text-ink-400">{shortSource === "remix"
+                  ? `Free: cuts each beat from that shot's finished long clip and crops it to vertical (${segDone}/${shots.length} shots have one; others are generated with the model above).`
+                  : "Generates a fresh vertical clip per beat with the model above (≈6 clips)."}</p>
+              </div>
+              <label className="flex items-center gap-2 text-xs text-ink-300"><input type="checkbox" checked={captions} onChange={(e) => setCaptions(e.target.checked)} className="accent-[#4cc9f0]" /> Burn captions</label>
+              <Button variant="primary" className="w-full" disabled={busy || !shots.length} onClick={makeSummaryShort}>Make {shortSeconds}s short</Button>
             </div>
           )}
         </div>
 
         {/* results */}
         <div className="space-y-6">
+          {summaries.length > 0 && (
+            <div className="rounded-xl border border-ink-800 bg-ink-900 p-4">
+              <h2 className="mb-3 text-sm font-semibold">Shorts</h2>
+              <div className="space-y-4">
+                {summaries.slice(0, 4).map((j) => {
+                  const plan = JSON.parse(j.generation_params || "{}").plan as { title: string; beats: { shot: number; seconds: number; caption: string; voiceover: string }[] } | undefined;
+                  return (
+                    <div key={j.id} className="flex gap-4 border-b border-ink-800 pb-4 last:border-0 last:pb-0">
+                      <div className="w-56 shrink-0">
+                        {j.video_url ? <video src={j.video_url} controls preload="metadata" className="aspect-[9/16] w-full rounded-lg bg-black" /> : (
+                          <div className="grid aspect-[9/16] w-full place-items-center rounded-lg bg-ink-800 text-xs text-ink-400">{j.status === "running" || j.status === "queued" ? <Spinner /> : j.status}</div>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge tone={tone(j.status)}>{j.status}</Badge>
+                          <span className="text-ink-400">{JSON.parse(j.generation_params || "{}").source === "generate" ? `${j.provider} · ${j.model}` : "remix"} · {j.segments ? `beats ${j.segments.done}/${j.segments.total}` : "planning…"}</span>
+                          <span className="ml-auto text-ink-400">{new Date(j.created_at + "Z").toLocaleString()}</span>
+                        </div>
+                        {(j.status === "running" || j.status === "queued") && <div className="h-1 overflow-hidden rounded bg-ink-700"><div className="h-full bg-cue transition-all" style={{ width: `${j.progress * 100}%` }} /></div>}
+                        {plan?.beats && (
+                          <ol className="space-y-1">
+                            {plan.beats.map((b, i) => (
+                              <li key={i} className="flex gap-2"><span className="w-14 shrink-0 font-mono text-ink-400">#{b.shot} · {Math.round(b.seconds * 10) / 10}s</span><span><b className="text-ink-100">{b.caption}</b> <span className="text-ink-400">— “{b.voiceover}”</span></span></li>
+                            ))}
+                          </ol>
+                        )}
+                        <div className="flex flex-wrap gap-3">
+                          {j.video_url && <a href={j.video_url} download className="text-cue hover:underline">Download</a>}
+                          {j.video_url && <button onClick={() => reveal(j.video_url!)} className="text-cue hover:underline">Show in Finder</button>}
+                          {j.request_url && <a href={j.request_url} target="_blank" className="text-ink-300 hover:underline">Script (JSON)</a>}
+                          {(j.status === "running" || j.status === "queued") && <button onClick={async () => { await api(`/api/jobs/${j.id}`, { method: "DELETE" }); load(); }} className="text-red-300 hover:underline">Cancel</button>}
+                          {(j.status === "error" || j.status === "cancelled") && <button onClick={() => retryOne(j.id)} className="text-reel hover:underline">Retry</button>}
+                        </div>
+                        {j.error && <p className={j.status === "error" ? "text-red-300" : "text-ink-400"}>{j.error}</p>}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           {stitched.length > 0 && (
             <div className="rounded-xl border border-ink-800 bg-ink-900 p-4">
               <h2 className="mb-3 text-sm font-semibold">Stitched long video</h2>
@@ -233,7 +291,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
           <div className="overflow-hidden rounded-xl border border-ink-800">
             <table className="w-full text-sm">
               <thead className="bg-ink-900 text-left text-[11px] uppercase tracking-wider text-ink-400">
-                <tr><th className="p-3">Shot</th><th className="p-3">Long segment</th><th className="p-3">Short</th></tr>
+                <tr><th className="p-3">Shot</th><th className="p-3">Long segment</th>{legacyShorts && <th className="p-3">Old per-shot shorts</th>}</tr>
               </thead>
               <tbody>
                 {shots.map((s, i) => (
@@ -260,7 +318,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
                         </div>
                       )}
                     </td>
-                    {(["long_segment", "short"] as const).map((type) => {
+                    {(legacyShorts ? (["long_segment", "short"] as const) : (["long_segment"] as const)).map((type) => {
                       const j = latest(s.id, type);
                       return (
                         <td key={type} className="p-3">

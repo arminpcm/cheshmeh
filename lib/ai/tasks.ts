@@ -130,3 +130,50 @@ for the video "${ctx.conceptTitle}". It must work with no context: open with a 1
 SHOT: ${ctx.narrative}
 Respond with ONLY the video-generation prompt (max 120 words): visuals, motion, camera, mood, plus the voice-over line in quotes.`)).trim();
 }
+
+// ---------------------------------------------------------------- summary short
+export interface ShortBeat { shot: number; seconds: number; caption: string; voiceover: string; prompt: string }
+export interface ShortPlan { title: string; beats: ShortBeat[] }
+
+/** Plan ONE vertical short (~30 s) that summarises the whole video, built from a handful of its shots. */
+export async function planSummaryShort(ctx: { title: string; style: string; seconds: number; shots: { narrative: string }[] }): Promise<ShortPlan & { backend: string }> {
+  const n = ctx.shots.length;
+  const be = await activeBackend();
+  let plan: ShortPlan;
+  if (be.id === "mock" || n === 0) {
+    const k = Math.max(1, Math.min(n, Math.round(ctx.seconds / 5)));
+    plan = {
+      title: ctx.title,
+      beats: Array.from({ length: k }, (_, i) => {
+        const s = ctx.shots[Math.round((i * (n - 1)) / Math.max(1, k - 1))];
+        const vo = s?.narrative.match(/"([^"]+)"/)?.[1] ?? s?.narrative ?? "";
+        return { shot: Math.round((i * (n - 1)) / Math.max(1, k - 1)) + 1, seconds: ctx.seconds / k, caption: vo.split(/\s+/).slice(0, 6).join(" "), voiceover: vo, prompt: s?.narrative ?? "" };
+      }),
+    };
+  } else {
+    const list = ctx.shots.map((s, i) => `${i + 1}. ${s.narrative.replace(/\s+/g, " ").slice(0, 260)}`).join("\n");
+    const out = await be.complete(SYSTEM, `Create ONE ${ctx.seconds}-second vertical YouTube Short (9:16) that summarises this whole ${n}-shot video and makes people want to watch it.
+
+VIDEO: "${ctx.title}"${ctx.style ? ` — style: ${ctx.style}` : ""}
+SHOTS:
+${list}
+
+Rules:
+- 5 to 8 beats, played as hard cuts. Seconds per beat between 3 and 7; all beats must sum to exactly ${ctx.seconds}.
+- Beat 1 is the HOOK: the most surprising or visually striking moment, with a question or bold claim (first 2 seconds decide if people keep watching).
+- Then the key steps of the story IN ORDER, one beat each, skipping minor ones.
+- Last beat: payoff + "Full video on the channel".
+- "shot": the 1-based number of the shot whose visuals this beat uses (the most visual moment for that step).
+- "caption": on-screen text, max 6 words, punchy. "voiceover": one short spoken line. "prompt": what moves on screen in this beat (for a video model), one sentence.
+
+Respond with ONLY JSON: {"title": string, "beats": [{"shot": number, "seconds": number, "caption": string, "voiceover": string, "prompt": string}]}`);
+    plan = extractJson<ShortPlan>(out);
+  }
+  // sanitise: valid shots, ≥3 s each, durations summing to the target
+  const beats = (plan.beats ?? []).filter((b) => b && Number.isFinite(Number(b.shot))).slice(0, 10)
+    .map((b) => ({ ...b, shot: Math.min(n, Math.max(1, Math.round(Number(b.shot)))), seconds: Math.max(3, Number(b.seconds) || 4), caption: String(b.caption ?? ""), voiceover: String(b.voiceover ?? ""), prompt: String(b.prompt ?? "") }));
+  if (!beats.length) throw new Error("Short planner returned no beats");
+  const sum = beats.reduce((a, b) => a + b.seconds, 0);
+  beats.forEach((b) => (b.seconds = Math.max(3, Math.round(((b.seconds * ctx.seconds) / sum) * 10) / 10)));
+  return { title: plan.title || ctx.title, beats, backend: be.id };
+}
