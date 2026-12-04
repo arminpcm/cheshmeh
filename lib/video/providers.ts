@@ -325,7 +325,8 @@ export const fal: VideoProvider = {
         prompt: clipText(r.prompt, KLING_PROMPT_MAX - 100), start_image_url: r.first.url, resolution: r.resolution || process.env.FAL_RESOLUTION || "720p",
       };
       // multi-shot: total length is the sum of the shot durations, so no separate duration; each shot prompt ≤ 512 chars
-      if (r.shots?.length) body.multi_prompt = r.shots.map((x) => ({ prompt: clipText(x.prompt, KLING_SHOT_PROMPT_MAX), duration: Math.max(3, Math.round(x.duration)) }));
+      // fal accepts EITHER prompt OR multi_prompt, never both
+      if (r.shots?.length) { delete body.prompt; body.multi_prompt = r.shots.map((x) => ({ prompt: clipText(x.prompt, KLING_SHOT_PROMPT_MAX), duration: Math.max(3, Math.round(x.duration)) })); }
       else body.duration = Math.max(3, Math.min(30, Math.round(r.seconds)));
       if (r.mids?.length) body.middle_image_urls = r.mids.map((m) => m.url);
       if (r.last) body.end_image_url = r.last.url;
