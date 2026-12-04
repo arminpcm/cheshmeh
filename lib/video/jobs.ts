@@ -5,11 +5,11 @@ import { concepts, newId, segments, shots, videos, type Concept, type GeneratedV
 import { absPath, mediaUrl, saveMedia } from "../media";
 import { getRenderer, frameSize } from "../render";
 import { settings } from "../db";
-import { planSummaryShort, shortScript, type ShortBeat, type ShortPlan } from "../ai/tasks";
+import { condensePrompts, planSummaryShort, shortScript, type ShortBeat, type ShortPlan } from "../ai/tasks";
 import { tts, ttsConfigured } from "./narrate";
 import { createCanvas } from "@napi-rs/canvas";
 import { concat, lastFrame, probe, run, writeJson } from "./ffmpeg";
-import { getProvider, PermanentError, type ClipRequest, type FrameRef } from "./providers";
+import { fitPrompt, getProvider, KLING_SHOT_PROMPT_MAX, PermanentError, type ClipRequest, type FrameRef } from "./providers";
 import { polishConfigured, polishFrame } from "./stylize";
 
 export interface GenOptions {
@@ -434,6 +434,16 @@ async function runSummaryShort(jobId: string, opts: GenOptions, signal: AbortSig
       plan = await planSummaryShort({ title: concept.title, style: concept.style, seconds, brief: concept.original_prompt, shots: list });
       videos.update(jobId, { generation_params: JSON.stringify({ ...params, plan }) });
     }
+    // Multi-shot models cap each shot prompt (Kling 4.0: 512 chars). Over-long beats are REWRITTEN by Claude to fit,
+    // keeping action, camera and character looks — never just cut off.
+    if (source === "story" && (provider.supportsMultiShot?.(job.model) ?? false) && !(plan as ShortPlan & { condensed?: boolean }).condensed) {
+      const fitted = await condensePrompts(plan.beats.map((b) => ({ prompt: b.prompt })), KLING_SHOT_PROMPT_MAX, plan.cast);
+      plan = { ...plan, beats: plan.beats.map((b, i) => ({ ...b, prompt: fitted[i] ?? b.prompt })), condensed: true } as ShortPlan;
+      const p2 = JSON.parse(videos.get(jobId)?.generation_params || "{}");
+      videos.update(jobId, { generation_params: JSON.stringify({ ...p2, plan }) });
+      const left = plan.beats.filter((b) => b.prompt.length > KLING_SHOT_PROMPT_MAX).length;
+      if (left) console.warn(`[shotforge] ${left} beat prompt(s) still over ${KLING_SHOT_PROMPT_MAX} chars after rewriting; they will be trimmed at a sentence boundary`);
+    }
     writeJson(absPath(`${dir}/request.json`), { type: "summary_short", source, provider: provider.id, model: job.model, seconds, resolution, plan });
     videos.update(jobId, { request_url: mediaUrl(`${dir}/request.json`), progress: 0.06 });
     const isLocal = provider.id === "local-animatic";
@@ -518,9 +528,10 @@ async function runSummaryShort(jobId: string, opts: GenOptions, signal: AbortSig
             let first: FrameRef;
             if (k === 0) first = await polishedStart(list[ch[0].shot - 1] ?? list[0], `${dir}/start`);
             else { const p = absPath(`${dir}/story-${k}-start.png`); await lastFrame(prevRaw!, p); first = { path: p, url: mediaUrl(`${dir}/story-${k}-start.png`) }; }
-            const shotsArg = multi ? ch.map((b) => ({ prompt: `${b.prompt} Characters: ${plan.cast}`.slice(0, 2400), duration: b.seconds })) : undefined;
+            // beat prompts were rewritten to fit by Claude above; character notes are appended only when there is room
+            const shotsArg = multi ? ch.map((b) => ({ prompt: fitPrompt(b.prompt, plan.cast, KLING_SHOT_PROMPT_MAX), duration: b.seconds })) : undefined;
             await provider.generate({
-              prompt: `${plan.cast} ${multi ? "" : ch[0].prompt + " "}${look} Vertical 9:16 framing. One continuous, smoothly connected sequence.`.slice(0, 2400),
+              prompt: fitPrompt(`${multi ? "" : ch[0].prompt + " "}${look} Vertical 9:16 framing. One continuous, smoothly connected sequence.`, plan.cast, 2000),
               first, shots: shotsArg, seconds: secs, aspect: "9:16", model: job.model, outPath: raw,
               code: (list[ch[0].shot - 1] ?? list[0]).compact_code, t0: 0, t1: 1, resolution,
             }, (p) => videos.update(jobId, { progress: 0.1 + (0.7 * (k + p)) / chunks.length }), signal, resumeFor(sg));

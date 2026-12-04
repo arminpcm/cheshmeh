@@ -172,7 +172,9 @@ It will be generated as ONE continuous multi-shot video, so it must feel like a 
 - "shot": the 1-based number of the storyboard shot that best matches this beat (beat 1's shot gives the opening frame).
 - "voiceover": the narration spoken during that beat. All voiceover lines together are ONE natural, conversational narration of about ${words} words (≈2.3 words per second; at most ${Math.round(words * 1.1)}). The last line ends with a nudge to watch the full video.
 - "caption": max 5 punchy words shown on screen during that beat.
-- "cast": one paragraph describing every recurring character's look precisely (colors, clothing, shape) so they stay identical across beats.
+- "cast": describe every recurring character's look precisely (colors, clothing, shape) so they stay identical across beats — at most 300 characters.
+- LENGTH LIMIT: each "prompt" must be at most 380 characters (the video model rejects longer shot prompts). Be vivid but tight.
+- Never call the look "low-poly" or "blocky": it is a polished, dimensional, stylized 3D animated film.
 
 Respond with ONLY JSON: {"title": string, "cast": string, "beats": [{"shot": number, "seconds": number, "caption": string, "voiceover": string, "prompt": string}]}`);
     plan = extractJson<ShortPlan>(out);
@@ -189,4 +191,42 @@ Respond with ONLY JSON: {"title": string, "cast": string, "beats": [{"shot": num
     if (diff > 0) { b.seconds++; diff--; } else if (b.seconds > 3) { b.seconds--; diff++; }
   }
   return { title: plan.title || ctx.title, cast: String(plan.cast ?? ""), beats, backend: be.id };
+}
+
+/**
+ * Rewrite video-model prompts that exceed `max` characters so they fit WITHOUT losing meaning: Claude keeps the
+ * action, the camera movement, the connection to the previous beat and each character's key look. Returns one
+ * prompt per input (unchanged if it already fits). Falls back to null for an item if no AI backend is available.
+ */
+export async function condensePrompts(items: { prompt: string; context?: string }[], max: number, cast: string): Promise<(string | null)[]> {
+  const need = items.map((it, i) => ({ ...it, i })).filter((it) => it.prompt.length > max);
+  const out: (string | null)[] = items.map((it) => (it.prompt.length <= max ? it.prompt : null));
+  if (!need.length) return out;
+  const be = await activeBackend();
+  if (be.id === "mock") return out;
+  const target = Math.floor(max * 0.88); // leave headroom: models count characters slightly differently
+  const ask = async (list: typeof need, limit: number) => {
+    const res = await be.complete(SYSTEM, `Rewrite each video-generation shot prompt below so it is AT MOST ${limit} characters (count carefully), without losing meaning.
+Keep, in this order of priority: (1) what happens / the action, (2) camera movement and how it connects to the previous shot, (3) each character's key look (use short tags from the cast, e.g. "Drip (glossy black droplet, white eyes)"), (4) mood/lighting. Drop filler words, repetition and style boilerplate (style is set elsewhere). Never say "low-poly". Plain prose, no lists.
+
+CAST: ${cast}
+
+PROMPTS:
+${list.map((it, k) => `${k + 1}. (${it.prompt.length} chars) ${it.prompt}`).join("\n")}
+
+Respond with ONLY a JSON array of ${list.length} strings, in the same order.`);
+    try {
+      const arr = JSON.parse(res.slice(res.indexOf("["), res.lastIndexOf("]") + 1));
+      return Array.isArray(arr) ? arr.map(String) : [];
+    } catch { return []; }
+  };
+  let rewritten = await ask(need, target);
+  need.forEach((it, k) => { const r = (rewritten[k] ?? "").trim(); if (r && r.length <= max) out[it.i] = r; });
+  // one stricter pass for any that are still too long
+  const still = need.filter((it) => out[it.i] === null);
+  if (still.length) {
+    rewritten = await ask(still, Math.floor(max * 0.7));
+    still.forEach((it, k) => { const r = (rewritten[k] ?? "").trim(); if (r && r.length <= max) out[it.i] = r; });
+  }
+  return out;
 }

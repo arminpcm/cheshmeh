@@ -105,6 +105,26 @@ export async function poll<T>(fn: () => Promise<T | null>, progress: (p: number)
   }
   throw new Error("timed out waiting for provider");
 }
+/** Trim text to at most n characters, preferring a sentence end, else a word boundary. */
+export function clipText(t: string, n: number): string {
+  t = t.replace(/\s+/g, " ").trim();
+  if (t.length <= n) return t;
+  const cut = t.slice(0, n);
+  const sentence = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("! "), cut.lastIndexOf("? "));
+  if (sentence > n * 0.6) return cut.slice(0, sentence + 1);
+  const sp = cut.lastIndexOf(" ");
+  return (sp > n * 0.5 ? cut.slice(0, sp) : cut).replace(/[,;:\s]+$/, "");
+}
+/** Fit a shot prompt (plus optional character notes, if there's room) into a model's per-prompt limit. */
+export function fitPrompt(main: string, extra: string, max: number, label = "Characters: "): string {
+  const clean = (x: string) => x.replace(/\blow[- ]?poly\b\s*/gi, "").replace(/\s+/g, " ").trim();
+  const base = clipText(clean(main), max);
+  const room = max - base.length - label.length - 1;
+  return extra && room > 60 ? `${base} ${label}${clipText(clean(extra), room)}` : base;
+}
+export const KLING_SHOT_PROMPT_MAX = 512;
+export const KLING_PROMPT_MAX = 2500;
+
 const model = (p: VideoProvider, id: string) => p.models.find((m) => m.id === id) ?? p.models[0];
 
 // ---------------------------------------------------------------- local animatic
@@ -302,10 +322,10 @@ export const fal: VideoProvider = {
   describe(r) {
     if (r.model === FAL_V4) {
       const body: Record<string, unknown> = {
-        prompt: r.prompt, start_image_url: r.first.url, resolution: r.resolution || process.env.FAL_RESOLUTION || "720p",
+        prompt: clipText(r.prompt, KLING_PROMPT_MAX - 100), start_image_url: r.first.url, resolution: r.resolution || process.env.FAL_RESOLUTION || "720p",
       };
-      // multi-shot: total length is the sum of the shot durations, so no separate duration
-      if (r.shots?.length) body.multi_prompt = r.shots.map((x) => ({ prompt: x.prompt, duration: Math.max(3, Math.round(x.duration)) }));
+      // multi-shot: total length is the sum of the shot durations, so no separate duration; each shot prompt ≤ 512 chars
+      if (r.shots?.length) body.multi_prompt = r.shots.map((x) => ({ prompt: clipText(x.prompt, KLING_SHOT_PROMPT_MAX), duration: Math.max(3, Math.round(x.duration)) }));
       else body.duration = Math.max(3, Math.min(30, Math.round(r.seconds)));
       if (r.mids?.length) body.middle_image_urls = r.mids.map((m) => m.url);
       if (r.last) body.end_image_url = r.last.url;
