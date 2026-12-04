@@ -133,47 +133,60 @@ Respond with ONLY the video-generation prompt (max 120 words): visuals, motion, 
 
 // ---------------------------------------------------------------- summary short
 export interface ShortBeat { shot: number; seconds: number; caption: string; voiceover: string; prompt: string }
-export interface ShortPlan { title: string; beats: ShortBeat[] }
+export interface ShortPlan { title: string; cast: string; beats: ShortBeat[] }
 
-/** Plan ONE vertical short (~30 s) that summarises the whole video, built from a handful of its shots. */
-export async function planSummaryShort(ctx: { title: string; style: string; seconds: number; shots: { narrative: string }[] }): Promise<ShortPlan & { backend: string }> {
+/**
+ * Plan ONE vertical short (~30 s) that tells the whole video as a single connected mini-story.
+ * Beats are whole seconds (they become Kling multi-shot segments) and flow into each other; the voiceover lines
+ * together form one narration script (~2.3 words per second) read by a single TTS voice.
+ */
+export async function planSummaryShort(ctx: { title: string; style: string; seconds: number; brief: string; shots: { narrative: string }[] }): Promise<ShortPlan & { backend: string }> {
   const n = ctx.shots.length;
   const be = await activeBackend();
   let plan: ShortPlan;
   if (be.id === "mock" || n === 0) {
     const k = Math.max(1, Math.min(n, Math.round(ctx.seconds / 5)));
     plan = {
-      title: ctx.title,
+      title: ctx.title, cast: "",
       beats: Array.from({ length: k }, (_, i) => {
-        const s = ctx.shots[Math.round((i * (n - 1)) / Math.max(1, k - 1))];
+        const idx = Math.round((i * (n - 1)) / Math.max(1, k - 1));
+        const s = ctx.shots[idx];
         const vo = s?.narrative.match(/"([^"]+)"/)?.[1] ?? s?.narrative ?? "";
-        return { shot: Math.round((i * (n - 1)) / Math.max(1, k - 1)) + 1, seconds: ctx.seconds / k, caption: vo.split(/\s+/).slice(0, 6).join(" "), voiceover: vo, prompt: s?.narrative ?? "" };
+        return { shot: idx + 1, seconds: ctx.seconds / k, caption: vo.split(/\s+/).slice(0, 6).join(" "), voiceover: vo, prompt: s?.narrative ?? "" };
       }),
     };
   } else {
     const list = ctx.shots.map((s, i) => `${i + 1}. ${s.narrative.replace(/\s+/g, " ").slice(0, 260)}`).join("\n");
-    const out = await be.complete(SYSTEM, `Create ONE ${ctx.seconds}-second vertical YouTube Short (9:16) that summarises this whole ${n}-shot video and makes people want to watch it.
+    const words = Math.round(ctx.seconds * 2.3);
+    const out = await be.complete(SYSTEM, `Write ONE ${ctx.seconds}-second vertical YouTube Short (9:16) that tells the story of this whole ${n}-shot video and makes people want to watch the full version.
 
 VIDEO: "${ctx.title}"${ctx.style ? ` — style: ${ctx.style}` : ""}
+ORIGINAL BRIEF (cast, tone): ${ctx.brief.replace(/\s+/g, " ").slice(0, 1500)}
 SHOTS:
 ${list}
 
-Rules:
-- 5 to 8 beats, played as hard cuts. Seconds per beat between 3 and 7; all beats must sum to exactly ${ctx.seconds}.
-- Beat 1 is the HOOK: the most surprising or visually striking moment, with a question or bold claim (first 2 seconds decide if people keep watching).
-- Then the key steps of the story IN ORDER, one beat each, skipping minor ones.
-- Last beat: payoff + "Full video on the channel".
-- "shot": the 1-based number of the shot whose visuals this beat uses (the most visual moment for that step).
-- "caption": on-screen text, max 6 words, punchy. "voiceover": one short spoken line. "prompt": what moves on screen in this beat (for a video model), one sentence.
+It will be generated as ONE continuous multi-shot video, so it must feel like a single flowing mini-story, NOT a slideshow of separate clips:
+- 4 to 6 beats. "seconds" are WHOLE numbers between 3 and 8 and must add up to exactly ${ctx.seconds}.
+- Beat 1 is the HOOK (most surprising or visual moment + a question or bold claim). Then the key steps IN ORDER. Last beat: payoff.
+- Each beat's "prompt" must connect to the previous one: carry the same characters through, and describe how we get there (camera follows, pushes in, pans across, match cut on motion). Describe characters by appearance every time, exactly as in "cast". Rich, cinematic, stylized 3D animation; no on-screen text.
+- "shot": the 1-based number of the storyboard shot that best matches this beat (beat 1's shot gives the opening frame).
+- "voiceover": the narration spoken during that beat. All voiceover lines together are ONE natural, conversational narration of about ${words} words (≈2.3 words per second; at most ${Math.round(words * 1.1)}). The last line ends with a nudge to watch the full video.
+- "caption": max 5 punchy words shown on screen during that beat.
+- "cast": one paragraph describing every recurring character's look precisely (colors, clothing, shape) so they stay identical across beats.
 
-Respond with ONLY JSON: {"title": string, "beats": [{"shot": number, "seconds": number, "caption": string, "voiceover": string, "prompt": string}]}`);
+Respond with ONLY JSON: {"title": string, "cast": string, "beats": [{"shot": number, "seconds": number, "caption": string, "voiceover": string, "prompt": string}]}`);
     plan = extractJson<ShortPlan>(out);
   }
-  // sanitise: valid shots, ≥3 s each, durations summing to the target
-  const beats = (plan.beats ?? []).filter((b) => b && Number.isFinite(Number(b.shot))).slice(0, 10)
-    .map((b) => ({ ...b, shot: Math.min(n, Math.max(1, Math.round(Number(b.shot)))), seconds: Math.max(3, Number(b.seconds) || 4), caption: String(b.caption ?? ""), voiceover: String(b.voiceover ?? ""), prompt: String(b.prompt ?? "") }));
+  const beats = (plan.beats ?? []).filter((b) => b && Number.isFinite(Number(b.shot))).slice(0, 8)
+    .map((b) => ({ shot: Math.min(n, Math.max(1, Math.round(Number(b.shot)))), seconds: Math.max(3, Number(b.seconds) || 5), caption: String(b.caption ?? ""), voiceover: String(b.voiceover ?? ""), prompt: String(b.prompt ?? "") }));
   if (!beats.length) throw new Error("Short planner returned no beats");
+  // whole seconds, each ≥ 3, summing exactly to the target
   const sum = beats.reduce((a, b) => a + b.seconds, 0);
-  beats.forEach((b) => (b.seconds = Math.max(3, Math.round(((b.seconds * ctx.seconds) / sum) * 10) / 10)));
-  return { title: plan.title || ctx.title, beats, backend: be.id };
+  beats.forEach((b) => (b.seconds = Math.max(3, Math.round((b.seconds * ctx.seconds) / sum))));
+  let diff = ctx.seconds - beats.reduce((a, b) => a + b.seconds, 0);
+  for (let k = 0; diff !== 0 && k < 200; k++) {
+    const b = beats[k % beats.length];
+    if (diff > 0) { b.seconds++; diff--; } else if (b.seconds > 3) { b.seconds--; diff++; }
+  }
+  return { title: plan.title || ctx.title, cast: String(plan.cast ?? ""), beats, backend: be.id };
 }

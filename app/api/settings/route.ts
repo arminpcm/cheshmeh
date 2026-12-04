@@ -3,6 +3,7 @@ import { settings } from "@/lib/db";
 import { BACKENDS, activeBackend } from "@/lib/ai/backends";
 import { PROVIDERS } from "@/lib/video/providers";
 import { DEFAULT_LOOK } from "@/lib/video/jobs";
+import { TTS_MODELS, DEFAULT_TTS, DEFAULT_VOICE, DEFAULT_VOICE_STYLE, ttsConfigured } from "@/lib/video/narrate";
 import { DEFAULT_POLISH_PROMPT, IMAGE_MODELS, DEFAULT_IMAGE_MODEL, polishConfigured } from "@/lib/video/stylize";
 
 export async function GET() {
@@ -12,6 +13,7 @@ export async function GET() {
     backends,
     active: (await activeBackend()).id,
     defaultLook: DEFAULT_LOOK,
+    tts: { configured: ttsConfigured(), models: TTS_MODELS, defaultModel: DEFAULT_TTS, defaultVoice: DEFAULT_VOICE, defaultStyle: DEFAULT_VOICE_STYLE },
     polish: { configured: polishConfigured(), defaultPrompt: DEFAULT_POLISH_PROMPT, models: IMAGE_MODELS, defaultModel: DEFAULT_IMAGE_MODEL },
     providers: PROVIDERS.map((p) => ({ id: p.id, name: p.name, blurb: p.blurb, env: p.env, configured: p.configured(), models: p.models })),
   });

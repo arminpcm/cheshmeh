@@ -14,6 +14,8 @@ export interface ClipRequest {
   first: FrameRef;
   last?: FrameRef;
   mids?: FrameRef[]; // extra in-between keyframes for models that accept them (e.g. Kling 4.0)
+  shots?: { prompt: string; duration: number }[]; // multi-shot: one continuous generation with per-shot prompts (Kling 4.0)
+  resolution?: string; // e.g. "1080p"; provider default otherwise
   seconds: number;
   aspect: "16:9" | "9:16";
   model: string;
@@ -32,6 +34,8 @@ export interface VideoProvider {
   supportsLastFrame: (model: string) => boolean;
   /** How many in-between keyframes the model accepts in one call (0 = none). */
   maxMiddleFrames?: (model: string) => number;
+  /** Can generate several shots in one continuous call (per-shot prompts). */
+  supportsMultiShot?: (model: string) => boolean;
   configured(): boolean;
   /** Request body that would be sent (also used for dry runs). Binary frames are referenced, not inlined. */
   describe(req: ClipRequest): unknown;
@@ -293,13 +297,16 @@ export const fal: VideoProvider = {
   maxClipSeconds: (m) => (m === FAL_V4 ? 30 : 10),
   supportsLastFrame: (m) => model(fal, m).lastFrame,
   maxMiddleFrames: (m) => (m === FAL_V4 ? 8 : 0),
+  supportsMultiShot: (m) => m === FAL_V4,
   configured: () => !!process.env.FAL_KEY,
   describe(r) {
     if (r.model === FAL_V4) {
       const body: Record<string, unknown> = {
-        prompt: r.prompt, start_image_url: r.first.url, duration: Math.max(3, Math.min(30, Math.round(r.seconds))),
-        resolution: process.env.FAL_RESOLUTION || "720p",
+        prompt: r.prompt, start_image_url: r.first.url, resolution: r.resolution || process.env.FAL_RESOLUTION || "720p",
       };
+      // multi-shot: total length is the sum of the shot durations, so no separate duration
+      if (r.shots?.length) body.multi_prompt = r.shots.map((x) => ({ prompt: x.prompt, duration: Math.max(3, Math.round(x.duration)) }));
+      else body.duration = Math.max(3, Math.min(30, Math.round(r.seconds)));
       if (r.mids?.length) body.middle_image_urls = r.mids.map((m) => m.url);
       if (r.last) body.end_image_url = r.last.url;
       return { endpoint: `POST https://queue.fal.run/${r.model}`, body };

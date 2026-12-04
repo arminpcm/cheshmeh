@@ -75,6 +75,12 @@ export async function concat(files: string[], out: string, w: number, h: number)
   await run([...inputs, "-filter_complex", `${parts.join(";")};${chain}`, ...maps, "-c:v", "libx264", "-preset", "veryfast", "-movflags", "+faststart", out]);
 }
 
+/** Save the last frame of a video as PNG (used to chain continuous clips). */
+export async function lastFrame(video: string, out: string) {
+  mkdirSync(path.dirname(out), { recursive: true });
+  await run(["-sseof", "-0.08", "-i", video, "-frames:v", "1", "-update", "1", out]);
+}
+
 export function writeJson(file: string, data: unknown) {
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(data, null, 2));

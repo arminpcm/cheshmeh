@@ -1,13 +1,14 @@
 // Generation jobs: per-shot long segments, per-shot shorts, and stitching. Runs in-process (local app).
-import { existsSync, renameSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { concepts, newId, segments, shots, videos, type Concept, type GeneratedVideo, type Shot } from "../db";
+import { concepts, newId, segments, shots, videos, type Concept, type GeneratedVideo, type Shot, type VideoSegment as VideoSegmentT } from "../db";
 import { absPath, mediaUrl, saveMedia } from "../media";
 import { getRenderer, frameSize } from "../render";
 import { settings } from "../db";
-import { planSummaryShort, shortScript, type ShortPlan } from "../ai/tasks";
+import { planSummaryShort, shortScript, type ShortBeat, type ShortPlan } from "../ai/tasks";
+import { tts, ttsConfigured } from "./narrate";
 import { createCanvas } from "@napi-rs/canvas";
-import { concat, probe, run, writeJson } from "./ffmpeg";
+import { concat, lastFrame, probe, run, writeJson } from "./ffmpeg";
 import { getProvider, PermanentError, type ClipRequest, type FrameRef } from "./providers";
 import { polishConfigured, polishFrame } from "./stylize";
 
@@ -25,7 +26,10 @@ export interface GenOptions {
   polishPrompt?: string;        // override the polish instructions
   // summary short only
   seconds?: number;             // total length (default 30)
-  source?: "remix" | "generate"; // remix = cut from finished long clips (free); generate = new vertical clips
+  source?: "story" | "remix";   // story = one continuous multi-shot generation; remix = cut from finished long clips
+  narration?: boolean;          // TTS voice-over (default on)
+  ttsModel?: string; voice?: string; voiceStyle?: string;
+  resolution?: string;          // shorts default 1080p
 }
 
 export const DEFAULT_LOOK =
@@ -308,8 +312,11 @@ export async function stitch(conceptId: string): Promise<GeneratedVideo> {
 }
 
 // ================================================================ summary short
-// ONE vertical short for the whole video: Claude picks ~6 beats (hook → key steps → payoff), each beat takes a
-// shot's visuals (cut from its finished long clip, or freshly generated in 9:16), captions are burned in, then joined.
+// ONE vertical short for the whole video.
+//  - "story" (default): Claude writes a connected mini-story; Kling 4.0 renders it as ONE continuous multi-shot
+//    generation (up to 30 s per call; longer shorts chain from the previous clip's real last frame).
+//  - "remix": cuts each beat from that shot's finished long clip (free, but choppier).
+// Then: captions timed per beat + a TTS narration track mixed over the model's own audio.
 
 export function startSummaryShort(conceptId: string, opts: GenOptions) {
   const concept = concepts.get(conceptId);
@@ -318,7 +325,7 @@ export function startSummaryShort(conceptId: string, opts: GenOptions) {
   const model = opts.model || provider.models[0].id;
   const job = videos.create({
     concept_id: conceptId, type: "summary_short", provider: provider.id, model, batch_id: newId(),
-    generation_params: JSON.stringify({ ...opts, type: "summary_short", model, seconds: opts.seconds ?? 30, source: opts.source ?? "remix" }),
+    generation_params: JSON.stringify({ ...opts, type: "summary_short", model, seconds: opts.seconds ?? 30, source: opts.source ?? "story" }),
   });
   enqueue(job.id);
   return { job };
@@ -330,14 +337,14 @@ function captionPng(text: string): Buffer {
   const c = createCanvas(SW, SH);
   const ctx = c.getContext("2d");
   if (text.trim()) {
-    const size = 76;
+    const size = 78;
     ctx.font = `800 ${size}px "Helvetica Neue", Arial, sans-serif`;
     const words = text.trim().split(/\s+/), lines: string[] = [];
     let cur = "";
     for (const w of words) { const t = cur ? `${cur} ${w}` : w; if (ctx.measureText(t).width > SW * 0.8 && cur) { lines.push(cur); cur = w; } else cur = t; }
     if (cur) lines.push(cur);
     const lh = size * 1.18, boxH = lines.length * lh + 56, boxW = Math.min(SW * 0.9, Math.max(...lines.map((l) => ctx.measureText(l).width)) + 80);
-    const x = (SW - boxW) / 2, y = SH * 0.66;
+    const x = (SW - boxW) / 2, y = SH * 0.68;
     ctx.fillStyle = "rgba(20,20,30,0.72)";
     ctx.beginPath(); ctx.roundRect(x, y, boxW, boxH, 36); ctx.fill();
     ctx.fillStyle = "#FFFFFF"; ctx.textAlign = "center"; ctx.textBaseline = "top";
@@ -346,14 +353,64 @@ function captionPng(text: string): Buffer {
   return c.toBuffer("image/png");
 }
 
-/** Cut [start, start+dur] of src, crop the centre to 9:16, scale to 1080×1920, burn the caption, keep audio. */
-async function makeBeatClip(src: string, start: number, dur: number, caption: string, out: string) {
-  const cap = out.replace(/\.mp4$/, "-caption.png");
-  writeFileSync(cap, captionPng(caption));
+/** Cut [start, start+dur] of src, centre-crop to 9:16, 1080×1920 @30fps, keep audio. */
+async function cropClip(src: string, start: number, dur: number, out: string) {
   await run([
-    "-ss", start.toFixed(3), "-t", dur.toFixed(3), "-i", src, "-loop", "1", "-t", dur.toFixed(3), "-i", cap,
-    "-filter_complex", `[0:v]crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=${SW}:${SH},setsar=1,fps=30[v];[v][1:v]overlay=0:0:shortest=1,format=yuv420p[out]`,
-    "-map", "[out]", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-t", dur.toFixed(3), out,
+    "-ss", start.toFixed(3), "-t", dur.toFixed(3), "-i", src,
+    "-vf", `crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=${SW}:${SH},setsar=1,fps=30,format=yuv420p`,
+    "-map", "0:v", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "aac", "-b:a", "192k", out,
+  ]);
+}
+
+/** Burn per-beat captions and mix the narration over the video's own audio (ducked). */
+async function finalizeShort(base: string, plan: ShortPlan, opts: GenOptions, dir: string, outRel: string, signal: AbortSignal) {
+  const info = await probe(base);
+  const L = info.duration;
+  const inputs: string[] = ["-i", base];
+  const vf: string[] = [];
+  let prev = "[0:v]";
+  let idx = 1;
+  if (opts.captions !== false) {
+    const total = plan.beats.reduce((a, b) => a + b.seconds, 0) || 1;
+    let t = 0;
+    plan.beats.forEach((b, i) => {
+      const a = (t * L) / total, e = ((t + b.seconds) * L) / total;
+      t += b.seconds;
+      if (!b.caption.trim()) return;
+      const png = absPath(`${dir}/caption-${i}.png`);
+      writeFileSync(png, captionPng(b.caption));
+      inputs.push("-loop", "1", "-t", L.toFixed(3), "-i", png);
+      vf.push(`${prev}[${idx}:v]overlay=0:0:enable='between(t,${a.toFixed(2)},${e.toFixed(2)})'[v${idx}]`);
+      prev = `[v${idx}]`;
+      idx++;
+    });
+  }
+  // narration
+  let narr: string | undefined;
+  if (opts.narration !== false && ttsConfigured()) {
+    const text = plan.beats.map((b) => b.voiceover.trim()).filter(Boolean).join(" ");
+    if (text) {
+      const cached = [".wav", ".mp3", ".ogg"].map((x) => absPath(`${dir}/narration${x}`)).find((f) => existsSync(f));
+      narr = cached ?? await tts({ text, outRel: `${dir}/narration.wav`, model: opts.ttsModel, voice: opts.voice, style: opts.voiceStyle, signal });
+    }
+  }
+  const af: string[] = [];
+  let aMap: string[] = ["-map", "0:a?"];
+  if (narr) {
+    const nd = (await probe(narr)).duration || 0;
+    const room = Math.max(1, L - 0.6);
+    const tempo = nd > room ? Math.min(1.25, nd / room) : 1; // speed up a long read slightly rather than cut it
+    inputs.push("-i", narr);
+    const vo = `[${idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,atempo=${tempo.toFixed(3)},adelay=300:all=1,apad,atrim=duration=${L.toFixed(3)}[vo]`;
+    if (info.hasAudio) af.push(`[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.25[bg]`, vo, `[bg][vo]amix=inputs=2:duration=first:normalize=0[aout]`);
+    else af.push(vo.replace("[vo]", "[aout]"));
+    aMap = ["-map", "[aout]"];
+  }
+  const graph = [...vf, ...af].join(";");
+  const vMap = vf.length ? ["-map", prev] : ["-map", "0:v"];
+  await run([
+    ...inputs, ...(graph ? ["-filter_complex", graph] : []), ...vMap, ...aMap,
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-t", L.toFixed(3), "-movflags", "+faststart", absPath(outRel),
   ]);
 }
 
@@ -365,88 +422,122 @@ async function runSummaryShort(jobId: string, opts: GenOptions, signal: AbortSig
   const list = shots.byConcept(concept.id);
   const dir = `${concept.id}/videos/${job.id}`;
   const seconds = opts.seconds ?? 30;
-  const source = opts.source ?? "remix";
+  const source = opts.source ?? "story";
   const look = (opts.look ?? DEFAULT_LOOK).trim();
+  const resolution = opts.resolution ?? "1080p";
   videos.update(jobId, { status: "running", progress: 0.02 });
   try {
-    // 1. script (kept across retries so a retry doesn't re-plan)
+    // 1. script (kept across retries)
     const params = JSON.parse(videos.get(jobId)?.generation_params || "{}");
     let plan: ShortPlan = params.plan;
     if (!plan?.beats?.length) {
-      plan = await planSummaryShort({ title: concept.title, style: concept.style, seconds, shots: list });
+      plan = await planSummaryShort({ title: concept.title, style: concept.style, seconds, brief: concept.original_prompt, shots: list });
       videos.update(jobId, { generation_params: JSON.stringify({ ...params, plan }) });
     }
-    writeJson(absPath(`${dir}/request.json`), { type: "summary_short", source, provider: provider.id, model: job.model, seconds, plan });
-    videos.update(jobId, { request_url: mediaUrl(`${dir}/request.json`), progress: 0.08 });
+    writeJson(absPath(`${dir}/request.json`), { type: "summary_short", source, provider: provider.id, model: job.model, seconds, resolution, plan });
+    videos.update(jobId, { request_url: mediaUrl(`${dir}/request.json`), progress: 0.06 });
+    const isLocal = provider.id === "local-animatic";
+    if (!isLocal && !provider.configured() && source === "story") throw new PermanentError(`${provider.name} has no API key — set ${provider.env.join(" + ")}.`);
 
-    // latest finished long clip per shot (newest first)
-    const longDone = new Map<string, string>();
-    for (const v of videos.byConcept(concept.id)) {
-      if (v.type !== "long_segment" || v.status !== "done" || !v.video_url || !v.shot_id || longDone.has(v.shot_id)) continue;
-      const p = absPath(decodeURIComponent(v.video_url.replace("/api/media/", "")));
-      if (existsSync(p)) longDone.set(v.shot_id, p);
-    }
-
-    // 2. one clip per beat, tracked as segments (finished ones are reused on retry)
-    const beatFiles: string[] = [];
-    for (let i = 0; i < plan.beats.length; i++) {
-      if (signal.aborted) return;
-      const b = plan.beats[i];
-      const shot = list[b.shot - 1] ?? list[0];
-      const sg = segments.ensure(jobId, i, 0, 1);
-      const out = absPath(`${dir}/beat-${i}.mp4`);
-      if (sg.status === "done" && existsSync(out)) { beatFiles.push(out); continue; }
+    const polishedStart = async (shot: Shot, rel: string) => {
+      let f = await renderFrame(shot.compact_code, 0.5, "9:16", `${rel}.png`);
+      if (provider.configured() && (opts.polish ?? true) && polishConfigured()) {
+        const prel = `${rel}-3d.png`;
+        f = existsSync(absPath(prel)) ? { url: mediaUrl(prel), path: absPath(prel) }
+          : await polishFrame({ frame: f, scene: `${shot.narrative} ${plan.cast}`, instructions: opts.polishPrompt, model: opts.polishModel, outRel: prel, signal });
+      }
+      return f;
+    };
+    const tracked = async (k: number, out: string, make: (sg: VideoSegmentT) => Promise<void>) => {
+      const sg = segments.ensure(jobId, k, 0, 1);
+      if (sg.status === "done" && existsSync(out)) return;
       segments.update(sg.id, { attempts: sg.attempts + 1, status: "pending", error: null });
-      try {
-        let src = source === "remix" ? longDone.get(shot.id) : undefined;
-        let start = 0;
-        if (src) {
-          const d = (await probe(src)).duration;
-          start = Math.max(0, (d - b.seconds) / 2); // the middle of the shot is usually its clearest moment
-        } else {
-          // generate a fresh vertical clip for this beat
-          const raw = absPath(`${dir}/beat-${i}-raw.mp4`);
-          if (!existsSync(raw)) {
-            const isLocal = provider.id === "local-animatic";
-            const frames: FrameRef[] = [];
-            if (!isLocal) for (const t of [0, 0.5, 1]) frames.push(await renderFrame(shot.compact_code, t, "9:16", `${dir}/b${i}-kf-${t}.png`));
-            if (!isLocal && provider.configured() && (opts.polish ?? true) && polishConfigured()) {
-              let anchor: FrameRef | undefined;
-              for (let k = 0; k < frames.length; k++) {
-                const rel = `${dir}/b${i}-kf-${k}-3d.png`;
-                frames[k] = existsSync(absPath(rel)) ? { url: mediaUrl(rel), path: absPath(rel) } : await polishFrame({
-                  frame: frames[k], refs: anchor ? [anchor] : [], scene: shot.narrative, instructions: opts.polishPrompt, model: opts.polishModel, outRel: rel, signal,
-                });
-                anchor ??= frames[k];
-              }
-            }
-            if (!isLocal && !provider.configured()) throw new PermanentError(`${provider.name} has no API key — set ${provider.env.join(" + ")}, or use "Remix finished clips".`);
-            const useLast = provider.supportsLastFrame(job.model), maxMid = provider.maxMiddleFrames?.(job.model) ?? 0;
-            let remote = JSON.parse(sg.remote || "{}");
-            await provider.generate({
-              prompt: `${b.prompt} ${look} Vertical 9:16 framing, one continuous shot.`, first: frames[0] ?? { url: "", path: "" },
-              last: useLast ? frames[2] : undefined, mids: maxMid > 0 && frames[1] ? [frames[1]] : undefined,
-              seconds: Math.max(3, Math.round(b.seconds)), aspect: "9:16", model: job.model, outPath: raw, code: shot.compact_code, t0: 0, t1: 1,
-            }, (p) => videos.update(jobId, { progress: 0.1 + (0.8 * (i + p)) / plan.beats.length }), signal, {
-              get: () => remote, set: (v) => { remote = v; segments.update(sg.id, { remote: JSON.stringify(v), status: "submitted" }); },
-            });
+      try { await make(sg); segments.update(sg.id, { status: "done", out_path: out }); }
+      catch (e) { if (!signal.aborted) segments.update(sg.id, { status: "error", error: (e as Error).message, remote: e instanceof PermanentError ? "{}" : segments.byJob(jobId).find((x) => x.id === sg.id)?.remote ?? "{}" }); throw e; }
+    };
+    const resumeFor = (sg: VideoSegmentT) => {
+      let remote = JSON.parse(sg.remote || "{}");
+      return { get: () => remote, set: (v: Record<string, unknown>) => { remote = v; segments.update(sg.id, { remote: JSON.stringify(v), status: "submitted" }); } };
+    };
+
+    const pieces: string[] = [];
+    if (source === "remix") {
+      // cut each beat from that shot's finished long clip (newest), generating any that are missing
+      const longDone = new Map<string, string>();
+      for (const v of videos.byConcept(concept.id)) {
+        if (v.type !== "long_segment" || v.status !== "done" || !v.video_url || !v.shot_id || longDone.has(v.shot_id)) continue;
+        const p = absPath(decodeURIComponent(v.video_url.replace("/api/media/", "")));
+        if (existsSync(p)) longDone.set(v.shot_id, p);
+      }
+      for (let i = 0; i < plan.beats.length; i++) {
+        if (signal.aborted) return;
+        const b = plan.beats[i], shot = list[b.shot - 1] ?? list[0];
+        const out = absPath(`${dir}/beat-${i}.mp4`);
+        await tracked(i, out, async (sg) => {
+          let src = longDone.get(shot.id), start = 0;
+          if (src) start = Math.max(0, ((await probe(src)).duration - b.seconds) / 2);
+          else {
+            if (!isLocal && !provider.configured()) throw new PermanentError(`Shot ${b.shot} has no finished long clip and ${provider.name} has no API key.`);
+            src = absPath(`${dir}/beat-${i}-raw.mp4`);
+            const first = isLocal ? { url: "", path: "" } : await polishedStart(shot, `${dir}/b${i}-start`);
+            await provider.generate({ prompt: `${plan.cast} ${b.prompt} ${look}`, first, seconds: Math.max(3, b.seconds), aspect: "9:16", model: job.model, outPath: src, code: shot.compact_code, t0: 0, t1: 1, resolution },
+              () => {}, signal, resumeFor(sg));
           }
-          src = raw;
-        }
-        await makeBeatClip(src, start, b.seconds, opts.captions === false ? "" : b.caption, out);
-        segments.update(sg.id, { status: "done", out_path: out });
-        beatFiles.push(out);
-        videos.update(jobId, { progress: 0.1 + (0.8 * (i + 1)) / plan.beats.length });
-      } catch (e) {
-        if (signal.aborted) throw e;
-        segments.update(sg.id, { status: "error", error: (e as Error).message, remote: e instanceof PermanentError ? "{}" : sg.remote });
-        throw e;
+          await cropClip(src, start, b.seconds, out);
+        });
+        pieces.push(out);
+        videos.update(jobId, { progress: 0.1 + (0.7 * (i + 1)) / plan.beats.length });
+      }
+    } else if (isLocal) {
+      // free preview: each beat animates its storyboard shot
+      for (let i = 0; i < plan.beats.length; i++) {
+        const b = plan.beats[i], shot = list[b.shot - 1] ?? list[0];
+        const raw = absPath(`${dir}/beat-${i}-raw.mp4`), out = absPath(`${dir}/beat-${i}.mp4`);
+        await tracked(i, out, async (sg) => {
+          await provider.generate({ prompt: b.prompt, first: { url: "", path: "" }, seconds: b.seconds, aspect: "9:16", model: job.model, outPath: raw, code: shot.compact_code, t0: 0, t1: 1 }, () => {}, signal, resumeFor(sg));
+          await cropClip(raw, 0, b.seconds, out);
+        });
+        pieces.push(out);
+      }
+    } else {
+      // continuous story: chunks of ≤ maxClip seconds; multi-shot models render a whole chunk in ONE call
+      const multi = provider.supportsMultiShot?.(job.model) ?? false;
+      const maxClip = provider.maxClipSeconds(job.model);
+      const chunks: ShortBeat[][] = [];
+      for (const b of plan.beats) {
+        const cur = chunks[chunks.length - 1];
+        if (multi && cur && cur.reduce((a, x) => a + x.seconds, 0) + b.seconds <= maxClip) cur.push(b); else chunks.push([b]);
+      }
+      let prevRaw: string | undefined;
+      for (let k = 0; k < chunks.length; k++) {
+        if (signal.aborted) return;
+        const ch = chunks[k], secs = ch.reduce((a, x) => a + x.seconds, 0);
+        const raw = absPath(`${dir}/story-${k}-raw.mp4`), out = absPath(`${dir}/story-${k}.mp4`);
+        await tracked(k, out, async (sg) => {
+          if (!existsSync(raw)) {
+            let first: FrameRef;
+            if (k === 0) first = await polishedStart(list[ch[0].shot - 1] ?? list[0], `${dir}/start`);
+            else { const p = absPath(`${dir}/story-${k}-start.png`); await lastFrame(prevRaw!, p); first = { path: p, url: mediaUrl(`${dir}/story-${k}-start.png`) }; }
+            const shotsArg = multi ? ch.map((b) => ({ prompt: `${b.prompt} Characters: ${plan.cast}`.slice(0, 2400), duration: b.seconds })) : undefined;
+            await provider.generate({
+              prompt: `${plan.cast} ${multi ? "" : ch[0].prompt + " "}${look} Vertical 9:16 framing. One continuous, smoothly connected sequence.`.slice(0, 2400),
+              first, shots: shotsArg, seconds: secs, aspect: "9:16", model: job.model, outPath: raw,
+              code: (list[ch[0].shot - 1] ?? list[0]).compact_code, t0: 0, t1: 1, resolution,
+            }, (p) => videos.update(jobId, { progress: 0.1 + (0.7 * (k + p)) / chunks.length }), signal, resumeFor(sg));
+          }
+          await cropClip(raw, 0, secs, out);
+        });
+        prevRaw = raw;
+        pieces.push(out);
       }
     }
     if (signal.aborted) return;
-    // 3. join
+    // 3. join pieces, then captions + narration
+    videos.update(jobId, { progress: 0.85 });
+    const base = absPath(`${dir}/base.mp4`);
+    if (pieces.length === 1) copyFileSync(pieces[0], base); else await concat(pieces, base, SW, SH);
     const rel = `${dir}/short.mp4`;
-    await concat(beatFiles, absPath(rel), SW, SH);
+    await finalizeShort(base, plan, opts, dir, rel, signal);
     videos.update(jobId, { status: "done", progress: 1, video_url: mediaUrl(rel), error: null });
   } catch (e) {
     if (signal.aborted || videos.get(jobId)?.status === "cancelled") return;

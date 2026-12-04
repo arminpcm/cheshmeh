@@ -20,7 +20,13 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   const [model, setModel] = useState("");
   const [mode, setMode] = useState<"long" | "short">("long");
   const [shortSeconds, setShortSeconds] = useState(30);
-  const [shortSource, setShortSource] = useState<"remix" | "generate">("remix");
+  const [shortSource, setShortSource] = useState<"story" | "remix">("story");
+  const [narration, setNarration] = useState(true);
+  const [ttsInfo, setTtsInfo] = useState<{ configured: boolean; models: { id: string; label: string; voices: string[] }[]; defaultModel: string; defaultVoice: string; defaultStyle: string } | null>(null);
+  const [ttsModel, setTtsModel] = useState("");
+  const [voice, setVoice] = useState("");
+  const [voiceStyle, setVoiceStyle] = useState("");
+  const [shortRes, setShortRes] = useState("1080p");
   const [kfMode, setKfMode] = useState<"via-mid" | "first-last">("via-mid");
   const [captions, setCaptions] = useState(true);
   const [scope, setScope] = useState<"all" | "final" | "selected">("all");
@@ -43,6 +49,11 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
     api<{ providers: ProviderInfo[]; settings: Record<string, string>; defaultLook: string; polish: { configured: boolean; defaultPrompt: string; models: { id: string; label: string }[]; defaultModel: string } }>("/api/settings").then((s) => {
       setProviders(s.providers);
       setPolishInfo(s.polish);
+      const t = (s as unknown as { tts: { configured: boolean; models: { id: string; label: string; voices: string[] }[]; defaultModel: string; defaultVoice: string; defaultStyle: string } }).tts;
+      setTtsInfo(t);
+      setTtsModel(s.settings["short.ttsModel"] ?? t.defaultModel);
+      setVoice(s.settings["short.voice"] ?? t.defaultVoice);
+      setVoiceStyle(s.settings["short.voiceStyle"] ?? t.defaultStyle);
       setPolishModel(s.settings["video.polishModel"] ?? s.polish.defaultModel);
       setPolishPrompt(s.settings["video.polishPrompt"] ?? s.polish.defaultPrompt);
       if (s.settings["video.polish"] === "0") setPolish(false);
@@ -68,7 +79,8 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   async function makeSummaryShort() {
     setBusy(true);
     await api("/api/settings", { method: "POST", json: { "video.provider": provider, "video.look": look } });
-    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type: "summary_short", provider, model, seconds: shortSeconds, source: shortSource, captions, look, polish, polishModel, polishPrompt } });
+    await api("/api/settings", { method: "POST", json: { "short.ttsModel": ttsModel, "short.voice": voice, "short.voiceStyle": voiceStyle } });
+    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type: "summary_short", provider, model, seconds: shortSeconds, source: shortSource, captions, narration, ttsModel, voice, voiceStyle, resolution: shortRes, look, polish, polishModel, polishPrompt } });
     await load(); setBusy(false);
   }
   async function start(type: "long" | "short") {
@@ -210,19 +222,47 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
             </div>
           ) : (
             <div className="space-y-3">
-              <p className="text-xs text-ink-400">One vertical short for the whole video: Claude picks ~6 beats (a hook, the key steps in order, a payoff), each built from one shot, captioned and cut together.</p>
+              <p className="text-xs text-ink-400">One vertical short for the whole video: Claude writes a connected mini-story (hook → key steps → payoff) with a narration script; then it&apos;s rendered, captioned and narrated.</p>
               <div>
                 <Label hint={`${shortSeconds}s`}>Short length</Label>
                 <input type="range" min={15} max={60} step={5} value={shortSeconds} onChange={(e) => setShortSeconds(Number(e.target.value))} className="w-full accent-[#f5b841]" />
               </div>
               <div>
                 <Label>Visuals</Label>
-                <Tabs value={shortSource} onChange={setShortSource} items={[{ id: "remix", label: "Remix finished clips" }, { id: "generate", label: "Generate new 9:16" }]} />
-                <p className="mt-1 text-[11px] text-ink-400">{shortSource === "remix"
-                  ? `Free: cuts each beat from that shot's finished long clip and crops it to vertical (${segDone}/${shots.length} shots have one; others are generated with the model above).`
-                  : "Generates a fresh vertical clip per beat with the model above (≈6 clips)."}</p>
+                <Tabs value={shortSource} onChange={setShortSource} items={[{ id: "story", label: "Continuous story" }, { id: "remix", label: "Remix finished clips" }]} />
+                <p className="mt-1 text-[11px] text-ink-400">{shortSource === "story"
+                  ? (model.startsWith("kling/v4")
+                    ? `One continuous Kling 4.0 multi-shot generation (up to 30s per call${shortSeconds > 30 ? "; longer shorts continue from the last frame" : ""}). ≈ $${(shortSeconds * (shortRes === "1080p" ? 0.235 : 0.157)).toFixed(2)} at ${shortRes}.`
+                    : "Pick fal.ai → Kling 4.0 for one continuous multi-shot generation. Other models make one clip per beat, each continuing from the previous clip's last frame.")
+                  : `Free: cuts each beat from that shot's finished long clip and crops it to vertical (${segDone}/${shots.length} shots have one). Choppier than a continuous story.`}</p>
               </div>
-              <label className="flex items-center gap-2 text-xs text-ink-300"><input type="checkbox" checked={captions} onChange={(e) => setCaptions(e.target.checked)} className="accent-[#4cc9f0]" /> Burn captions</label>
+              {shortSource === "story" && provider !== "local-animatic" && (
+                <div>
+                  <Label>Resolution</Label>
+                  <Tabs value={shortRes} onChange={setShortRes} items={[{ id: "720p", label: "720p" }, { id: "1080p", label: "1080p" }]} />
+                </div>
+              )}
+              <div className="rounded-md border border-ink-700 p-2.5">
+                <label className="flex items-center gap-2 text-xs text-ink-100"><input type="checkbox" checked={narration} onChange={(e) => setNarration(e.target.checked)} className="accent-[#4cc9f0]" /> Narration (voice-over){ttsInfo && !ttsInfo.configured && <span className="text-reel"> · needs FAL_KEY</span>}</label>
+                {narration && ttsInfo && (
+                  <div className="mt-2 space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <Select value={ttsModel} onChange={(e) => { setTtsModel(e.target.value); const m = ttsInfo.models.find((x) => x.id === e.target.value); if (m && !m.voices.includes(voice)) setVoice(m.voices[0]); }} className="h-8 text-xs">
+                        {ttsInfo.models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                      </Select>
+                      <Select value={voice} onChange={(e) => setVoice(e.target.value)} className="h-8 text-xs">
+                        {(ttsInfo.models.find((m) => m.id === ttsModel)?.voices ?? []).map((v) => <option key={v} value={v}>{v}</option>)}
+                      </Select>
+                    </div>
+                    {ttsModel.startsWith("google/") && (
+                      <textarea value={voiceStyle} onChange={(e) => setVoiceStyle(e.target.value)} rows={2} placeholder="Delivery style"
+                        className="w-full resize-y rounded-md border border-ink-700 bg-ink-900 px-2 py-1.5 text-[11px] outline-none focus:border-cue/60" />
+                    )}
+                    <p className="text-[11px] text-ink-400">The model&apos;s own sound stays underneath at low volume.</p>
+                  </div>
+                )}
+              </div>
+              <label className="flex items-center gap-2 text-xs text-ink-300"><input type="checkbox" checked={captions} onChange={(e) => setCaptions(e.target.checked)} className="accent-[#4cc9f0]" /> Burn captions (timed to each beat)</label>
               <Button variant="primary" className="w-full" disabled={busy || !shots.length} onClick={makeSummaryShort}>Make {shortSeconds}s short</Button>
             </div>
           )}
@@ -246,7 +286,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
                       <div className="min-w-0 flex-1 space-y-2 text-xs">
                         <div className="flex flex-wrap items-center gap-2">
                           <Badge tone={tone(j.status)}>{j.status}</Badge>
-                          <span className="text-ink-400">{JSON.parse(j.generation_params || "{}").source === "generate" ? `${j.provider} · ${j.model}` : "remix"} · {j.segments ? `beats ${j.segments.done}/${j.segments.total}` : "planning…"}</span>
+                          <span className="text-ink-400">{JSON.parse(j.generation_params || "{}").source === "remix" ? "remix" : `story · ${j.provider} · ${j.model}`} · {j.segments ? `beats ${j.segments.done}/${j.segments.total}` : "planning…"}</span>
                           <span className="ml-auto text-ink-400">{new Date(j.created_at + "Z").toLocaleString()}</span>
                         </div>
                         {(j.status === "running" || j.status === "queued") && <div className="h-1 overflow-hidden rounded bg-ink-700"><div className="h-full bg-cue transition-all" style={{ width: `${j.progress * 100}%` }} /></div>}
