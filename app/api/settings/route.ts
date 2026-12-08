@@ -20,7 +20,9 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
-  const b = (await req.json()) as Record<string, string>;
-  for (const [k, v] of Object.entries(b)) settings.set(k, String(v));
+  const b = (await req.json()) as Record<string, unknown>;
+  // only the app's own setting keys; values are length-capped (model ids are validated again where they are used)
+  const KEY = /^(ai\.(backend|model\.[a-z-]+)|video\.[A-Za-z]+|short\.[A-Za-z]+|render\.[A-Za-z]+)$/;
+  for (const [k, v] of Object.entries(b)) if (KEY.test(k)) settings.set(k, String(v).slice(0, 4000));
   return NextResponse.json(settings.all());
 }

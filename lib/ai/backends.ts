@@ -2,6 +2,7 @@
 // whatever login/subscription your terminal already has. Add new backends by implementing LLMBackend.
 import { spawn, execFile } from "node:child_process";
 import { settings } from "../db";
+import { safeModelId } from "../validate";
 
 export interface LLMBackend {
   id: string;
@@ -23,9 +24,13 @@ export const claudeCode: LLMBackend = {
   complete(system, prompt, opts = {}) {
     return new Promise((resolve, reject) => {
       const args = ["-p", "--output-format", "json", "--tools", "", "--no-session-persistence", "--system-prompt", system];
-      const model = opts.model || settings.get("ai.model.claude-code") || process.env.CLAUDE_CODE_MODEL;
+      // validated so a stored setting can never become an extra CLI flag (e.g. "--dangerously-…")
+      const model = safeModelId(opts.model || settings.get("ai.model.claude-code") || process.env.CLAUDE_CODE_MODEL);
       if (model) args.push("--model", model);
-      const child = spawn(CLAUDE_BIN(), args, { stdio: ["pipe", "pipe", "pipe"], env: process.env });
+      // the CLI doesn't need the video/image provider keys
+      const env = { ...process.env };
+      for (const k of ["FAL_KEY", "RUNWAYML_API_SECRET", "GEMINI_API_KEY", "LUMAAI_API_KEY"]) delete env[k];
+      const child = spawn(CLAUDE_BIN(), args, { stdio: ["pipe", "pipe", "pipe"], env });
       let out = "", err = "";
       const timer = setTimeout(() => { child.kill("SIGTERM"); reject(new Error("Claude Code timed out after 5 minutes")); }, 5 * 60_000);
       opts.signal?.addEventListener("abort", () => child.kill("SIGTERM"));
@@ -54,7 +59,7 @@ export const anthropicApi: LLMBackend = {
     return process.env.ANTHROPIC_API_KEY ? { ok: true, detail: "API key set" } : { ok: false, detail: "ANTHROPIC_API_KEY not set" };
   },
   async complete(system, prompt, opts = {}) {
-    const model = opts.model || settings.get("ai.model.anthropic-api") || process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5";
+    const model = safeModelId(opts.model || settings.get("ai.model.anthropic-api") || process.env.ANTHROPIC_MODEL) ?? "claude-sonnet-5-5";
     const r = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       signal: opts.signal,

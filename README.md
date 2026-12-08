@@ -52,6 +52,14 @@ npm run dev          # http://localhost:3000
   * **cut:** a hard cut.
 * **Stitch** applies these per shot (continue → a seamless 0.15s blend), or you can choose all dissolves or all cuts.
 
+## Security (local app)
+
+* The server listens on **127.0.0.1 only** (`npm run dev` / `npm start`), so other devices on your network can't reach it. To expose it on purpose, change `-H` in package.json and add the hostname to `SHOTFORGE_ALLOWED_HOSTS`.
+* `proxy.ts` only serves localhost host names, which blocks DNS rebinding. It refuses cross-site or cross-origin API calls and requires JSON request bodies, so a web page you visit can't trigger paid generations or change data.
+* Media paths are confined to `data/media/`. Model and voice ids are validated before they are used in CLI arguments or provider URLs. Settings accept only known keys.
+* Provider API keys live only in `.env.local` (gitignored). They are never written to job files, and they aren't passed to the Claude Code subprocess.
+* Clickjacking and MIME-sniffing headers are set in `next.config.ts`.
+
 ## Reliability
 
 * **Parallelism:** remote providers run 8 shots at once by default (Settings → *Parallel video generations*). The local animatic runs 2 at a time because it uses your CPU.

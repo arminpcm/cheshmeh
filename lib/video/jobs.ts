@@ -9,6 +9,7 @@ import { condensePrompts, isModerationError, planSummaryShort, rephraseForModera
 import { tts, ttsConfigured } from "./narrate";
 import { createCanvas } from "@napi-rs/canvas";
 import { concat, concatWithTransitions, lastFrame, probe, run, writeJson } from "./ffmpeg";
+import { capText, safeModelId, safeName } from "../validate";
 import { fitPrompt, getProvider, KLING_SHOT_PROMPT_MAX, PermanentError, type ClipRequest, type FrameRef } from "./providers";
 import { polishConfigured, polishFrame } from "./stylize";
 
@@ -113,7 +114,20 @@ export function retryFailed(conceptId: string, type?: "long_segment" | "short" |
   return retryJobs([...latest.values()].filter((j) => j.status === "error" || j.status === "cancelled").map((j) => j.id));
 }
 
-export function startGeneration(conceptId: string, opts: GenOptions) {
+/** Validate request-supplied ids that end up in provider URLs. */
+function cleanOpts(o: GenOptions): GenOptions {
+  return {
+    ...o,
+    model: safeModelId(o.model), polishModel: safeModelId(o.polishModel), ttsModel: safeModelId(o.ttsModel), voice: safeName(o.voice),
+    look: capText(o.look, 4000), polishPrompt: capText(o.polishPrompt, 4000), voiceStyle: capText(o.voiceStyle, 1000),
+    shotIds: Array.isArray(o.shotIds) ? o.shotIds.filter((x) => typeof x === "string").slice(0, 1000) : undefined,
+    seconds: o.seconds ? Math.max(5, Math.min(120, Number(o.seconds) || 30)) : undefined,
+    shortSeconds: o.shortSeconds ? Math.max(5, Math.min(120, Number(o.shortSeconds) || 25)) : undefined,
+  };
+}
+
+export function startGeneration(conceptId: string, rawOpts: GenOptions) {
+  const opts = cleanOpts(rawOpts);
   const concept = concepts.get(conceptId);
   if (!concept) throw new Error("concept not found");
   const provider = getProvider(opts.provider);
@@ -366,7 +380,8 @@ export async function stitch(conceptId: string, style: TransitionStyle = "smart"
 //  - "remix": cuts each beat from that shot's finished long clip (free, but choppier).
 // Then: captions timed per beat + a TTS narration track mixed over the model's own audio.
 
-export function startSummaryShort(conceptId: string, opts: GenOptions) {
+export function startSummaryShort(conceptId: string, rawOpts: GenOptions) {
+  const opts = cleanOpts(rawOpts);
   const concept = concepts.get(conceptId);
   if (!concept) throw new Error("concept not found");
   const provider = getProvider(opts.provider);

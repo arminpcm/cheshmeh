@@ -16,7 +16,9 @@ export function saveMedia(rel: string, buf: Buffer | Uint8Array): string {
 export function mediaUrl(rel: string) { return `/api/media/${rel.split(path.sep).join("/")}`; }
 export function absPath(rel: string) {
   const abs = path.resolve(MEDIA_DIR, rel);
-  if (!abs.startsWith(MEDIA_DIR)) throw new Error("bad path");
+  const inside = path.relative(MEDIA_DIR, abs);
+  // must stay INSIDE media/ (a prefix check would also allow sibling folders like media2/)
+  if (inside.startsWith("..") || path.isAbsolute(inside)) throw new Error("bad path");
   return abs;
 }
 /** Convert a /api/media/... URL back to an absolute file path. */

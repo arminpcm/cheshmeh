@@ -3,6 +3,7 @@ import { concepts, shots, settings } from "@/lib/db";
 import { saveMedia, absPath } from "@/lib/media";
 import { getRenderer, frameSize } from "@/lib/render";
 import { polishConfigured, polishFrame } from "@/lib/video/stylize";
+import { capText, safeModelId } from "@/lib/validate";
 
 type P = { params: Promise<{ id: string }> };
 export const maxDuration = 300;
@@ -24,7 +25,7 @@ export async function POST(req: Request, { params }: P) {
   try {
     const polished = await polishFrame({
       frame: lowpoly, scene: `${shot.narrative}${c.style ? ` Style: ${c.style}.` : ""}`,
-      instructions: b.prompt, model: b.model, outRel: `${c.id}/previews/${shot.id}/${stamp}-3d.png`,
+      instructions: capText(b.prompt, 4000), model: safeModelId(b.model), outRel: `${c.id}/previews/${shot.id}/${stamp}-3d.png`,
     });
     return NextResponse.json({ lowpoly: lowpoly.url, polished: polished.url });
   } catch (e) {
