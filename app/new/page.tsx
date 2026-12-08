@@ -9,8 +9,8 @@ export default function NewConcept() {
   const router = useRouter();
   const [prompt, setPrompt] = useState("");
   const [style, setStyle] = useState("");
-  const [minutes, setMinutes] = useState(1);
-  const [shotSeconds, setShotSeconds] = useState(10);
+  const [minutes, setMinutes] = useState(9);
+  const [shotSeconds, setShotSeconds] = useState(30);
   const [aspect, setAspect] = useState("16:9");
   const [busy, setBusy] = useState(false);
   const [backend, setBackend] = useState<string>("");
@@ -27,7 +27,7 @@ export default function NewConcept() {
   return (
     <main className="mx-auto max-w-3xl px-6 py-12">
       <h1 className="text-3xl font-semibold tracking-tight">What&apos;s the video about?</h1>
-      <p className="mt-2 text-ink-400">Describe the topic, characters and vibe. The planner breaks it into ~{shotSeconds}s shots and blocks each one out as editable SceneScript.</p>
+      <p className="mt-2 text-ink-400">Describe the topic, characters and vibe. The planner breaks it into ~{shotSeconds}s shots (each one continuous video generation; 30s is the most Kling 4.0 makes in one take) and blocks each one out as editable SceneScript.</p>
       <Textarea autoFocus rows={7} value={prompt} onChange={(e) => setPrompt(e.target.value)} className="mt-6 text-base leading-relaxed"
         placeholder="e.g. Why is the sky blue? A curious kid named Mia and her robot friend Bolt shrink down and ride a sunbeam through the atmosphere, watching blue light bounce around…" />
       <div className="mt-6 grid gap-5 sm:grid-cols-2">
@@ -44,7 +44,7 @@ export default function NewConcept() {
         </div>
         <div>
           <Label hint={`${shotSeconds}s`}>Shot length</Label>
-          <input type="range" min={4} max={15} step={1} value={shotSeconds} onChange={(e) => { setShotSeconds(Number(e.target.value)); setCountOverride(null); }} className="w-full accent-[#f5b841]" />
+          <input type="range" min={5} max={30} step={1} value={shotSeconds} onChange={(e) => { setShotSeconds(Number(e.target.value)); setCountOverride(null); }} className="w-full accent-[#f5b841]" />
         </div>
         <div>
           <Label>Aspect (long version)</Label>

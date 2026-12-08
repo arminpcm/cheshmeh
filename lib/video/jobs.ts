@@ -8,7 +8,7 @@ import { settings } from "../db";
 import { condensePrompts, planSummaryShort, shortScript, type ShortBeat, type ShortPlan } from "../ai/tasks";
 import { tts, ttsConfigured } from "./narrate";
 import { createCanvas } from "@napi-rs/canvas";
-import { concat, lastFrame, probe, run, writeJson } from "./ffmpeg";
+import { concat, concatWithTransitions, lastFrame, probe, run, writeJson } from "./ffmpeg";
 import { fitPrompt, getProvider, KLING_SHOT_PROMPT_MAX, PermanentError, type ClipRequest, type FrameRef } from "./providers";
 import { polishConfigured, polishFrame } from "./stylize";
 
@@ -21,6 +21,7 @@ export interface GenOptions {
   captions?: boolean;
   shotIds?: string[];
   look?: string;                // render-style direction appended to every prompt
+  chain?: boolean;              // long: shots marked "continue" start from the previous shot's real last frame (default on)
   polish?: boolean;             // turn low-poly keyframes into finished 3D stills before video generation (default on)
   polishModel?: string;         // fal image-edit model id
   polishPrompt?: string;        // override the polish instructions
@@ -169,12 +170,37 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
   const seconds = isShort ? opts.shortSeconds ?? 25 : shot.duration_seconds;
   const aspect = (isShort ? "9:16" : concept.aspect === "9:16" ? "9:16" : "16:9") as "16:9" | "9:16";
   const dir = `${concept.id}/videos/${job.id}`;
-  videos.update(jobId, { status: "running", progress: 0.02 });
+
+  // Continuity: a shot marked "continue" starts from the previous shot's REAL last frame, so the camera move and the
+  // action carry straight through the join. If the previous shot is still being generated in this batch, wait for it.
+  let carryFrame: FrameRef | undefined;
+  if (job.type === "long_segment" && opts.chain !== false && shot.transition === "continue" && provider.id !== "local-animatic" && provider.configured()) {
+    const list = shots.byConcept(concept.id);
+    const prev = list[list.findIndex((x) => x.id === shot.id) - 1];
+    if (prev) {
+      const prevJobs = videos.byConcept(concept.id).filter((v) => v.type === "long_segment" && v.shot_id === prev.id);
+      const same = prevJobs.find((v) => v.batch_id === job.batch_id);
+      if (same && (same.status === "queued" || same.status === "running")) {
+        videos.update(jobId, { error: `waiting for shot ${prev.ord + 1} to finish (continues from its last frame)` });
+        enqueue(jobId, 20_000); // still "queued"; frees the slot while waiting
+        return;
+      }
+      const done = (same?.status === "done" ? same : undefined) ?? prevJobs.find((v) => v.status === "done" && v.video_url);
+      const src = done?.video_url ? absPath(decodeURIComponent(done.video_url.replace("/api/media/", ""))) : null;
+      if (src && existsSync(src)) {
+        const rel = `${dir}/carry-in.png`;
+        if (!existsSync(absPath(rel))) await lastFrame(src, absPath(rel));
+        carryFrame = { path: absPath(rel), url: mediaUrl(rel) };
+      }
+    }
+  }
+
+  videos.update(jobId, { status: "running", progress: 0.02, error: null });
   try {
     const look = (opts.look ?? DEFAULT_LOOK).trim();
     const prompt = isShort
       ? `${await shortScript({ conceptTitle: concept.title, narrative: shot.narrative, seconds })} ${look} One continuous shot, vertical framing.`.trim()
-      : basePrompt(concept, shot, look);
+      : basePrompt(concept, shot, look) + (carryFrame ? " This shot continues seamlessly from the previous one: same place, lighting and characters; keep the camera moving smoothly from the opening frame." : "");
     const captionText = opts.captions ?? isShort ? (shot.narrative.match(/"([^"]+)"/)?.[1] ?? shot.narrative) : undefined;
 
     // How many clips? Long clips are split so each fits the model; "via-mid" always uses start→mid→end.
@@ -204,14 +230,17 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
       plan.push({ t0, t1, first: isLocal ? undefined : await frameAt(t0), last: !isLocal && useLast ? await frameAt(t1) : undefined, mids });
     }
 
+    const FIRST = (0).toFixed(4);
+    if (carryFrame && frames.has(FIRST)) frames.set(FIRST, carryFrame);
     // Polish pass: low-poly blockout → finished 3D stills (only when we'll actually call a real video model).
     const willRun = !isLocal && provider.configured();
     const doPolish = willRun && (opts.polish ?? true) && polishConfigured();
     if (doPolish) {
       const keys = [...frames.keys()].sort((a, b) => Number(a) - Number(b));
-      let anchor: FrameRef | undefined;
+      let anchor: FrameRef | undefined = carryFrame; // continuing shots match the look of the frame they start from
       for (let k = 0; k < keys.length; k++) {
         if (signal.aborted) return;
+        if (carryFrame && keys[k] === FIRST) continue; // already a finished frame
         videos.update(jobId, { progress: 0.03 + (0.12 * k) / keys.length });
         const cached = [".png", ".jpg", ".jpeg", ".webp"].map((x) => `${dir}/kf-${keys[k]}-3d${x}`).find((rel) => existsSync(absPath(rel)));
         const polished = cached ? { url: mediaUrl(cached), path: absPath(cached) } : await polishFrame({
@@ -234,7 +263,7 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
     }
     const manifest = {
       provider: provider.id, model: job.model, type: job.type, shot: { id: shot.id, ord: shot.ord, narrative: shot.narrative },
-      seconds, aspect, prompt, polished: doPolish, segments: reqs.map((r) => ({ t0: r.t0, t1: r.t1, first: r.first.url || undefined, mids: r.mids?.map((m) => m.url), last: r.last?.url, request: provider.describe(r) })),
+      seconds, aspect, prompt, polished: doPolish, continuesFrom: carryFrame?.url, segments: reqs.map((r) => ({ t0: r.t0, t1: r.t1, first: r.first.url || undefined, mids: r.mids?.map((m) => m.url), last: r.last?.url, request: provider.describe(r) })),
     };
     writeJson(absPath(`${dir}/request.json`), manifest);
     const requestUrl = mediaUrl(`${dir}/request.json`);
@@ -285,23 +314,33 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
 }
 
 /** Concatenate the latest finished long segment of every shot (in shot order) into the full video. */
-export async function stitch(conceptId: string): Promise<GeneratedVideo> {
+export type TransitionStyle = "smart" | "crossfade" | "cut";
+const FADE = { continue: 0.15, dissolve: 0.6, cut: 0 } as const;
+
+export async function stitch(conceptId: string, style: TransitionStyle = "smart"): Promise<GeneratedVideo> {
   const concept = concepts.get(conceptId)!;
   const all = videos.byConcept(conceptId).filter((v) => v.type === "long_segment" && v.status === "done" && v.video_url);
   const list = shots.byConcept(conceptId);
-  const files: string[] = [], missing: number[] = [];
+  const files: string[] = [], fades: number[] = [], missing: number[] = [];
+  let gap = false;
   for (const s of list) {
     const v = all.find((x) => x.shot_id === s.id); // byConcept is newest first
     const p = v?.video_url ? absPath(decodeURIComponent(v.video_url.replace("/api/media/", ""))) : null;
-    if (p && existsSync(p)) files.push(p); else missing.push(s.ord + 1);
+    if (p && existsSync(p)) {
+      // smart: per-shot transition (a missing shot before this one turns "continue" into a dissolve)
+      const t = style === "cut" ? "cut" : style === "crossfade" ? "dissolve" : gap && s.transition === "continue" ? "dissolve" : s.transition;
+      fades.push(FADE[t] ?? FADE.dissolve);
+      files.push(p);
+      gap = false;
+    } else { missing.push(s.ord + 1); gap = true; }
   }
-  const job = videos.create({ concept_id: conceptId, type: "long_stitched", provider: "ffmpeg", generation_params: JSON.stringify({ shots: list.length, missing }) });
+  const job = videos.create({ concept_id: conceptId, type: "long_stitched", provider: "ffmpeg", generation_params: JSON.stringify({ shots: list.length, missing, transitions: style }) });
   if (!files.length) return videos.update(job.id, { status: "error", error: "No finished long segments to stitch yet." })!;
   videos.update(job.id, { status: "running", progress: 0.1 });
   try {
     const rel = `${concept.id}/videos/${job.id}/full.mp4`;
     const [w, h] = concept.aspect === "9:16" ? [720, 1280] : [1280, 720];
-    await concat(files, absPath(rel), w, h);
+    await concatWithTransitions(files, fades, absPath(rel), w, h);
     return videos.update(job.id, {
       status: "done", progress: 1, video_url: mediaUrl(rel),
       error: missing.length ? `Stitched ${files.length}/${list.length} shots; missing shots: ${missing.join(", ")}` : null,

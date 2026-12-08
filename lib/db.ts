@@ -52,6 +52,8 @@ function open() {
   `);
   const cols = (d.prepare(`PRAGMA table_info(shots)`).all() as { name: string }[]).map((c) => c.name);
   if (!cols.includes("rendered_code")) d.exec(`ALTER TABLE shots ADD COLUMN rendered_code TEXT`);
+  // how this shot connects FROM the previous one: continue (same moment, camera carries on) | dissolve | cut
+  if (!cols.includes("transition")) d.exec(`ALTER TABLE shots ADD COLUMN transition TEXT NOT NULL DEFAULT 'dissolve'`);
   const vcols = (d.prepare(`PRAGMA table_info(generated_videos)`).all() as { name: string }[]).map((c) => c.name);
   if (!vcols.includes("attempts")) d.exec(`ALTER TABLE generated_videos ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`);
   d.exec(`
@@ -79,6 +81,7 @@ export interface Shot {
   narrative: string; camera_notes: string; notes: string; compact_code: string;
   start_frame_url: string | null; mid_frame_url: string | null; end_frame_url: string | null;
   rendered_code: string | null;
+  transition: "continue" | "dissolve" | "cut";
   status: "draft" | "final"; ai_status: "idle" | "working" | "error"; ai_error: string | null;
   created_at: string; updated_at: string;
 }
@@ -125,16 +128,16 @@ export const shots = {
   create(s: Partial<Shot> & { concept_id: string }) {
     const id = newId();
     const ord = s.ord ?? ((db.prepare(`SELECT COALESCE(MAX(ord),-1)+1 n FROM shots WHERE concept_id=?`).get(s.concept_id) as { n: number }).n);
-    db.prepare(`INSERT INTO shots (id,concept_id,ord,duration_seconds,narrative,camera_notes,notes,compact_code)
-      VALUES (@id,@concept_id,@ord,@duration_seconds,@narrative,@camera_notes,@notes,@compact_code)`).run({
+    db.prepare(`INSERT INTO shots (id,concept_id,ord,duration_seconds,narrative,camera_notes,notes,compact_code,transition)
+      VALUES (@id,@concept_id,@ord,@duration_seconds,@narrative,@camera_notes,@notes,@compact_code,@transition)`).run({
       id, concept_id: s.concept_id, ord, duration_seconds: s.duration_seconds ?? 10, narrative: s.narrative ?? "",
-      camera_notes: s.camera_notes ?? "", notes: s.notes ?? "", compact_code: s.compact_code ?? "",
+      camera_notes: s.camera_notes ?? "", notes: s.notes ?? "", compact_code: s.compact_code ?? "", transition: s.transition ?? "dissolve",
     });
     concepts.touch(s.concept_id);
     return this.get(id)!;
   },
   update(id: string, patch: Partial<Shot>) {
-    const allowed = ["duration_seconds", "narrative", "camera_notes", "notes", "compact_code", "start_frame_url", "mid_frame_url", "end_frame_url", "rendered_code", "status", "ai_status", "ai_error", "ord"] as const;
+    const allowed = ["duration_seconds", "narrative", "camera_notes", "notes", "compact_code", "start_frame_url", "mid_frame_url", "end_frame_url", "rendered_code", "transition", "status", "ai_status", "ai_error", "ord"] as const;
     const keys = allowed.filter((k) => k in patch);
     if (keys.length) db.prepare(`UPDATE shots SET ${keys.map((k) => `${k}=@${k}`).join(",")}, updated_at=datetime('now') WHERE id=@id`).run({ ...pick(patch, keys), id });
     const s = this.get(id);

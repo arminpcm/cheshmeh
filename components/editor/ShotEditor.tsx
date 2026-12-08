@@ -25,6 +25,7 @@ export default function ShotEditor({ conceptId }: { conceptId: string }) {
   const [camNotes, setCamNotes] = useState("");
   const [notes, setNotes] = useState("");
   const [duration, setDuration] = useState(10);
+  const [transition, setTransition] = useState<Shot["transition"]>("dissolve");
   const [stale, setStale] = useState(false);
   const hist = useRef<{ stack: string[]; i: number; at: number }>({ stack: [], i: -1, at: 0 });
   const [, force] = useState(0);
@@ -46,7 +47,7 @@ export default function ShotEditor({ conceptId }: { conceptId: string }) {
   const parsed = useMemo(() => parseScene(code), [code]);
 
   const loadDraft = useCallback((s: Shot) => {
-    setCode(s.compact_code); setNarrative(s.narrative); setCamNotes(s.camera_notes); setNotes(s.notes); setDuration(s.duration_seconds);
+    setCode(s.compact_code); setNarrative(s.narrative); setCamNotes(s.camera_notes); setNotes(s.notes); setDuration(s.duration_seconds); setTransition(s.transition ?? "dissolve");
     hist.current = { stack: [s.compact_code], i: 0, at: 0 };
     setStale(s.rendered_code !== null && s.rendered_code !== s.compact_code); setObj(null); setError(null);
   }, []);
@@ -265,6 +266,7 @@ export default function ShotEditor({ conceptId }: { conceptId: string }) {
                   {s.status === "final" ? <Badge tone="final">final</Badge> : <Badge>draft</Badge>}
                   {s.ai_status === "error" && <Badge tone="error" className="cursor-help"><span title={s.ai_error ?? ""}>ai error</span></Badge>}
                   <span className="text-[10px] text-ink-400">{s.duration_seconds}s</span>
+                  {i > 0 && <span className="text-[10px] text-ink-400" title={`From previous shot: ${s.transition}`}>{s.transition === "continue" ? "→ continue" : s.transition === "cut" ? "| cut" : "◐ dissolve"}</span>}
                   <span className="ml-auto hidden gap-0.5 group-hover:flex">
                     <button title="Duplicate" onClick={(e) => { e.stopPropagation(); addShot({ duplicateOf: s.id }); }} className="px-1 text-xs text-ink-400 hover:text-ink-100">⧉</button>
                     <button title="Delete" onClick={(e) => { e.stopPropagation(); deleteShot(s.id); }} className="px-1 text-xs text-ink-400 hover:text-red-300">✕</button>
@@ -335,6 +337,11 @@ export default function ShotEditor({ conceptId }: { conceptId: string }) {
                 <div>
                   <Label hint={<span className="flex items-center gap-1">duration <input type="number" min={2} max={60} value={duration} onChange={(e) => { setDuration(Number(e.target.value)); queueSave({ duration_seconds: Number(e.target.value) }); }} className="w-10 rounded bg-ink-900 px-1 text-right text-ink-100 outline-none" />s</span>}>Narrative / prompt</Label>
                   <Textarea rows={3} value={narrative} onChange={(e) => { setNarrative(e.target.value); queueSave({ narrative: e.target.value }); }} className="text-[13px]" />
+                </div>
+                <div>
+                  <Label hint="how this shot starts">From previous shot</Label>
+                  <Tabs<Shot["transition"]> value={transition} onChange={(v) => { setTransition(v); queueSave({ transition: v }); }}
+                    items={[{ id: "continue", label: "Continue" }, { id: "dissolve", label: "Dissolve" }, { id: "cut", label: "Cut" }]} />
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div><Label>Camera motivation</Label><Input value={camNotes} onChange={(e) => { setCamNotes(e.target.value); queueSave({ camera_notes: e.target.value }); }} placeholder="push-in, pan, static…" className="h-8 text-xs" /></div>

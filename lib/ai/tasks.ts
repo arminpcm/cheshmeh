@@ -3,7 +3,7 @@ import { SCENESCRIPT_SPEC, SAMPLE_SCENE } from "../scene/spec";
 import { activeBackend, type LLMBackend } from "./backends";
 import { mockPlan, mockSceneCode } from "./mock";
 
-export interface PlannedShot { narrative: string; camera_notes: string; duration_seconds: number }
+export interface PlannedShot { narrative: string; camera_notes: string; duration_seconds: number; transition?: "continue" | "dissolve" | "cut" }
 export interface PlanResult { title: string; style_bible: string; shots: PlannedShot[] }
 
 const SYSTEM = `You are the previsualization engine of a storyboard tool for educational and kids' YouTube videos.
@@ -27,10 +27,20 @@ export async function planShots(input: { prompt: string; style: string; shotCoun
 
 CONCEPT: ${input.prompt}
 STYLE / VIBE: ${input.style || "(choose something fitting: bright, friendly, clear)"}
-NUMBER OF SHOTS: exactly ${input.shotCount}, each about ${input.shotSeconds}s (shots are hard cuts; each shot is one clear visual beat).
+NUMBER OF SHOTS: exactly ${input.shotCount}, each about ${input.shotSeconds}s.
+${input.shotSeconds >= 20
+  ? `Each shot is ONE continuous ${input.shotSeconds}-second camera take rendered in a single video generation, so give it real development:
+2–4 connected moments (what we see at the start, around the middle, and at the end), with the camera moving through the scene
+(follow, push in, orbit, pan, rise up, dive into a cutaway). Narrative: 3–5 sentences, then 2–3 voice-over lines in quotes
+(≈2.3 spoken words per second of shot).`
+  : `Each shot is one clear visual beat. Narrative: 1–3 sentences (start → middle → end), plus the voice-over line in quotes.`}
 
 Write a strong narrative arc: hook in shot 1, build understanding step by step, payoff, recap, outro.
-Each shot's "narrative" is 1–3 sentences: what we SEE happen from start → middle → end of the shot, plus the voice-over line in quotes.
+The video should feel like one flowing film, not a slideshow. For each shot set "transition" = how it connects FROM the previous shot:
+- "continue": same place and moment — the camera keeps moving and the action carries straight on (its first frame is the previous shot's last frame). Use it generously, whenever the story stays in one location.
+- "dissolve": a soft crossfade to a new place or time.
+- "cut": a deliberate hard cut (rare; for surprise or comedic beats). Shot 1 is always "cut".
+When a shot will "continue", end the previous shot on a frame that naturally leads into it.
 Also write a "style_bible": SceneScript lines (see spec) fixing the palette (sky, ground, sun/amb) and every recurring
 character/prop with exact colors, e.g. "guide char c=#ef476f c2=#ffcda8 c3=#3d2b1f". Shots will copy these lines verbatim for consistency.
 
@@ -38,14 +48,17 @@ SceneScript spec for reference:
 ${SCENESCRIPT_SPEC}
 
 Respond with ONLY a JSON object:
-{"title": string, "style_bible": string, "shots": [{"narrative": string, "camera_notes": "static | push-in | pull-out | pan left | pan right | orbit | tilt up | low angle | ...", "duration_seconds": number}]}`;
+{"title": string, "style_bible": string, "shots": [{"narrative": string, "camera_notes": "static | push-in | pull-out | pan left | pan right | orbit | tilt up | low angle | follow | ...", "duration_seconds": number, "transition": "continue" | "dissolve" | "cut"}]}`;
   const out = await be.complete(SYSTEM, prompt);
   const j = extractJson<PlanResult>(out);
   if (!Array.isArray(j.shots) || !j.shots.length) throw new Error("Planner returned no shots");
   return {
     title: j.title || input.prompt.slice(0, 60),
     style_bible: j.style_bible || "",
-    shots: j.shots.map((s) => ({ narrative: s.narrative ?? "", camera_notes: s.camera_notes ?? "", duration_seconds: Number(s.duration_seconds) || input.shotSeconds })),
+    shots: j.shots.map((s, i) => ({
+      narrative: s.narrative ?? "", camera_notes: s.camera_notes ?? "", duration_seconds: Number(s.duration_seconds) || input.shotSeconds,
+      transition: i === 0 ? "cut" : (["continue", "dissolve", "cut"].includes(String(s.transition)) ? s.transition : "dissolve"),
+    })),
     backend: be.id,
   };
 }

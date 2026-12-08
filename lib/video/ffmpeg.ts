@@ -75,6 +75,45 @@ export async function concat(files: string[], out: string, w: number, h: number)
   await run([...inputs, "-filter_complex", `${parts.join(";")};${chain}`, ...maps, "-c:v", "libx264", "-preset", "veryfast", "-movflags", "+faststart", out]);
 }
 
+/**
+ * Join clips with per-join transitions: fades[i] (seconds) is the crossfade INTO clip i (fades[0] ignored).
+ * 0 → hard cut (one-frame blend), ~0.15 → seamless join for continuous shots, ~0.6 → soft dissolve.
+ * Video uses xfade, audio uses acrossfade (silence for clips without audio). Output w×h @24fps.
+ */
+export async function concatWithTransitions(files: string[], fades: number[], out: string, w: number, h: number) {
+  if (files.length === 1) return concat(files, out, w, h);
+  mkdirSync(path.dirname(out), { recursive: true });
+  const info = await Promise.all(files.map(probe));
+  const withAudio = info.some((x) => x.hasAudio);
+  const inputs = files.flatMap((f) => ["-i", f]);
+  const parts: string[] = [];
+  const dur = info.map((x) => Math.max(0.5, x.duration));
+  // a fade can't be longer than either neighbour allows
+  const F = fades.map((f, i) => (i === 0 ? 0 : Math.max(1 / 24, Math.min(f || 1 / 24, dur[i - 1] / 2, dur[i] / 2))));
+  files.forEach((_, i) => {
+    const d = dur[i].toFixed(3);
+    parts.push(`[${i}:v]scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p,trim=duration=${d},setpts=PTS-STARTPTS[v${i}]`);
+    if (withAudio) parts.push(info[i].hasAudio
+      ? `[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration=${d},asetpts=PTS-STARTPTS[a${i}]`
+      : `anullsrc=r=48000:cl=stereo,atrim=duration=${d},aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
+  });
+  let vPrev = "[v0]", aPrev = "[a0]", running = dur[0];
+  for (let i = 1; i < files.length; i++) {
+    const offset = Math.max(0, running - F[i]);
+    const vOut = i === files.length - 1 ? "[outv]" : `[vx${i}]`;
+    parts.push(`${vPrev}[v${i}]xfade=transition=fade:duration=${F[i].toFixed(3)}:offset=${offset.toFixed(3)}${vOut}`);
+    vPrev = vOut;
+    if (withAudio) {
+      const aOut = i === files.length - 1 ? "[outa]" : `[ax${i}]`;
+      parts.push(`${aPrev}[a${i}]acrossfade=d=${F[i].toFixed(3)}:c1=tri:c2=tri${aOut}`);
+      aPrev = aOut;
+    }
+    running = running + dur[i] - F[i];
+  }
+  const maps = withAudio ? ["-map", "[outv]", "-map", "[outa]", "-c:a", "aac", "-b:a", "192k"] : ["-map", "[outv]"];
+  await run([...inputs, "-filter_complex", parts.join(";"), ...maps, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-movflags", "+faststart", out]);
+}
+
 /** Save the last frame of a video as PNG (used to chain continuous clips). */
 export async function lastFrame(video: string, out: string) {
   mkdirSync(path.dirname(out), { recursive: true });

@@ -22,6 +22,7 @@ export function mockPlan(prompt: string, style: string, count: number, seconds: 
     narrative: `${beats[i % beats.length]} — ${topic}.`,
     camera_notes: ["static wide", "slow push-in", "pan left to right", "low angle tilt-up", "orbit 20°"][i % 5],
     duration_seconds: seconds,
+    transition: i === 0 ? "cut" : i % 3 === 0 ? "dissolve" : "continue",
   }));
   return {
     title: topic.replace(/^\w/, (c) => c.toUpperCase()),

@@ -29,6 +29,8 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   const [shortRes, setShortRes] = useState("1080p");
   const [kfMode, setKfMode] = useState<"via-mid" | "first-last">("via-mid");
   const [captions, setCaptions] = useState(true);
+  const [chain, setChain] = useState(true);
+  const [stitchStyle, setStitchStyle] = useState<"smart" | "crossfade" | "cut">("smart");
   const [scope, setScope] = useState<"all" | "final" | "selected">("all");
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [look, setLook] = useState("");
@@ -86,7 +88,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   async function start(type: "long" | "short") {
     setBusy(true);
     await api("/api/settings", { method: "POST", json: { "video.provider": provider, "video.look": look, "video.polish": polish ? "1" : "0", "video.polishModel": polishModel, "video.polishPrompt": polishPrompt } });
-    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type, provider, model, shortSeconds, keyframeMode: kfMode, captions: type === "short" ? captions : false, shotIds: targetShots.map((s) => s.id), look, polish, polishModel, polishPrompt } });
+    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type, provider, model, shortSeconds, keyframeMode: kfMode, captions: type === "short" ? captions : false, shotIds: targetShots.map((s) => s.id), look, polish, polishModel, polishPrompt, chain } });
     await load(); setBusy(false);
   }
   async function preview(shotId: string) {
@@ -107,7 +109,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
     if (!confirm(`Cancel all ${activeJobs} queued/running generations?`)) return;
     setBusy(true); await api(`/api/concepts/${id}/generate`, { method: "DELETE" }); await load(); setBusy(false);
   }
-  async function stitch() { setBusy(true); await api(`/api/concepts/${id}/stitch`, { method: "POST" }); await load(); setBusy(false); }
+  async function stitch() { setBusy(true); await api(`/api/concepts/${id}/stitch`, { method: "POST", json: { transitions: stitchStyle } }); await load(); setBusy(false); }
 
   const latest = (shotId: string, type: GeneratedVideo["type"]) => jobs.find((j) => j.shot_id === shotId && j.type === type);
   const stitched = jobs.filter((j) => j.type === "long_stitched");
@@ -169,7 +171,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
             <div>
               <Label>Keyframe use</Label>
               <Tabs value={kfMode} onChange={setKfMode} items={[{ id: "via-mid", label: "start→mid→end" }, { id: "first-last", label: "start→end" }]} />
-              <p className="mt-1 text-[11px] text-ink-400">{kfMode === "via-mid" ? (model.startsWith("kling/v4") ? "One clip per shot with the mid keyframe passed in between (shorts get 3 in-between keyframes)." : "Two clips per shot (start→mid, mid→end) so all three keyframes guide motion.") : "One clip per shot from start to end (split further only if longer than the model allows)."}</p>
+              <p className="mt-1 text-[11px] text-ink-400">{kfMode === "via-mid" ? (model.startsWith("kling/v4") ? "One continuous generation per shot (up to 30s), guided by start, end and in-between keyframes (about one every 8s)." : "Two clips per shot (start→mid, mid→end) so all three keyframes guide motion.") : "One clip per shot from start to end (split further only if longer than the model allows)."}</p>
             </div>
           )}
           {provider !== "local-animatic" && (
@@ -217,7 +219,16 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
           {mode === "long" ? (
             <div className="space-y-2">
               <p className="text-xs text-ink-400">One {concept.aspect} segment per shot using its keyframes + narrative, then stitch them in order.</p>
+              <label className="flex items-start gap-2 text-xs text-ink-300">
+                <input type="checkbox" checked={chain} onChange={(e) => setChain(e.target.checked)} className="mt-0.5 accent-[#4cc9f0]" />
+                <span><b className="text-ink-100">Continuity</b>: shots marked &ldquo;continue&rdquo; start from the previous shot&apos;s real last frame, so the camera carries through the join ({shots.filter((s, i) => i > 0 && s.transition === "continue").length} of {Math.max(0, shots.length - 1)} joins). Those shots wait for the one before them.</span>
+              </label>
               <Button variant="primary" className="w-full" disabled={busy || !targetShots.length} onClick={() => start("long")}>{scope === "selected" ? "Redo" : "Generate"} long video ({targetShots.length} segments)</Button>
+              <div>
+                <Label>Transitions when stitching</Label>
+                <Tabs value={stitchStyle} onChange={setStitchStyle} items={[{ id: "smart", label: "Per shot" }, { id: "crossfade", label: "All dissolve" }, { id: "cut", label: "All cut" }]} />
+                <p className="mt-1 text-[11px] text-ink-400">{stitchStyle === "smart" ? "continue → seamless 0.15s blend · dissolve → 0.6s crossfade · cut → hard cut (video and audio)." : stitchStyle === "crossfade" ? "0.6s crossfade (video and audio) between every shot." : "Hard cuts everywhere."}</p>
+              </div>
               <Button variant="outline" className="w-full" disabled={busy || !segDone} onClick={stitch}>Stitch {segDone}/{shots.length} finished segments</Button>
             </div>
           ) : (
@@ -382,7 +393,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
                                 {(j.status === "running" || j.status === "queued") && <button onClick={async () => { await api(`/api/jobs/${j.id}`, { method: "DELETE" }); load(); }} className="text-red-300 hover:underline">Cancel</button>}
                                 {(j.status === "error" || j.status === "cancelled" || j.status === "dry_run") && <button onClick={() => retryOne(j.id)} className="text-reel hover:underline">Retry</button>}
                               </div>
-                              {j.error && <p className={cn("text-[11px]", j.status === "dry_run" ? "text-reel" : "text-red-300")}>{j.error}</p>}
+                              {j.error && <p className={cn("text-[11px]", j.status === "dry_run" ? "text-reel" : j.status === "queued" || j.status === "running" ? "text-ink-400" : "text-red-300")}>{j.error}</p>}
                             </div>
                           )}
                         </td>

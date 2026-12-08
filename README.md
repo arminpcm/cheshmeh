@@ -23,7 +23,7 @@ npm run dev          # http://localhost:3000
 
 ## Workflow
 
-1. **New concept:** enter the prompt, style, length and shot length. Claude plans the arc and a *style bible*
+1. **New concept** (default 9 min with 30s shots: each shot is one continuous Kling 4.0 take, 30s being the most it makes in one generation): enter the prompt, style, length and shot length. Claude plans the arc and a *style bible*
    (palette + recurring cast as SceneScript lines), then writes every shot in the background, a few at a time.
 2. **Shot editor:**
    * Viewport: click to select. Drag to move on the ground, shift-drag to lift, alt-drag to turn,
@@ -42,6 +42,15 @@ npm run dev          # http://localhost:3000
      mid→end), so all three keyframes guide the motion. Then **Stitch** concatenates the shots in order.
    * **Shorts:** makes one vertical short (30s by default) for the whole video. Claude writes a connected mini-story: 4–6 beats (hook, key steps, payoff) plus a narration script of about 2.3 words per second. In **Continuous story** mode (the default), Kling 4.0 renders it as **one multi-shot generation** with per-beat prompts and a polished opening frame. Shorts longer than 30s chain from the previous clip's real last frame. **Remix** instead cuts beats from finished long clips (free, but choppier). Captions are timed to each beat. The narration is made with TTS on fal (Gemini 3.8 Flash TTS by default, or ElevenLabs v4) and mixed over the model's own sound at low volume.
      beat into hook → idea → payoff, and the keyframes are re-rendered vertically from the same SceneScript.
+
+## Smooth long videos
+
+* **Long shots:** with Kling 4.0 each shot (up to 30s) is a single generation, guided by its start and end keyframes plus an in-between keyframe about every 8 seconds.
+* **Shot transitions:** the planner marks how each shot connects to the previous one, and you can change it in the shot editor:
+  * **continue:** same place and moment. With **Continuity** on (the default), the shot starts from the previous shot's *real last frame*, so the camera carries straight through. These shots wait for the shot before them to finish.
+  * **dissolve:** a 0.6s crossfade of both picture and sound.
+  * **cut:** a hard cut.
+* **Stitch** applies these per shot (continue → a seamless 0.15s blend), or you can choose all dissolves or all cuts.
 
 ## Reliability
 
