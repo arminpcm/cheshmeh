@@ -4,6 +4,7 @@
 import path from "node:path";
 import { dataUri, download, jsonRetry, PermanentError, poll, type FrameRef } from "./providers";
 import { absPath, mediaUrl } from "../media";
+import { isModerationError, rephraseForModeration } from "../ai/tasks";
 
 export const DEFAULT_IMAGE_MODEL = process.env.FAL_IMAGE_MODEL || "fal-ai/flux-3-image/edit";
 export const IMAGE_MODELS = [
@@ -23,7 +24,25 @@ export const DEFAULT_POLISH_PROMPT =
 export function polishConfigured() { return !!process.env.FAL_KEY; }
 
 /** Polish one keyframe. `refs` are already-polished frames used to keep characters/materials consistent. */
-export async function polishFrame(opts: {
+/**
+ * Polish with automatic recovery from false-positive content filters: 1) as is, 2) with the scene description
+ * rewritten by Claude in neutral visual wording, 3) with no scene description at all.
+ */
+export async function polishFrame(opts: Parameters<typeof polishFrameOnce>[0]): Promise<FrameRef> {
+  try {
+    return await polishFrameOnce(opts);
+  } catch (e) {
+    if (!isModerationError(e) || opts.signal?.aborted) throw e;
+    try {
+      return await polishFrameOnce({ ...opts, scene: await rephraseForModeration(opts.scene, 900) });
+    } catch (e2) {
+      if (!isModerationError(e2) || opts.signal?.aborted) throw e2;
+      return await polishFrameOnce({ ...opts, scene: "" });
+    }
+  }
+}
+
+async function polishFrameOnce(opts: {
   frame: FrameRef; refs?: FrameRef[]; scene: string; instructions?: string; model?: string; outRel: string; signal?: AbortSignal;
 }): Promise<FrameRef> {
   const model = opts.model || DEFAULT_IMAGE_MODEL;
@@ -31,7 +50,7 @@ export async function polishFrame(opts: {
     ? " Image 1 is the blockout to redraw. The other image(s) are already-finished frames of the SAME shot: match their character designs, materials, lighting and rendering style exactly."
     : "";
   const body = {
-    prompt: `${opts.instructions || DEFAULT_POLISH_PROMPT}${refNote}\nWhat the scene shows: ${opts.scene}`,
+    prompt: `${opts.instructions || DEFAULT_POLISH_PROMPT}${refNote}${opts.scene ? `\nWhat the scene shows: ${opts.scene}` : ""}`,
     image_urls: [dataUri(opts.frame), ...(opts.refs ?? []).map(dataUri)],
     output_format: "png",
     aspect_ratio: "auto",

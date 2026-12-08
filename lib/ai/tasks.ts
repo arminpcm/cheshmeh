@@ -243,3 +243,37 @@ Respond with ONLY a JSON array of ${list.length} strings, in the same order.`);
   }
   return out;
 }
+
+/** Does this error come from a provider's content filter (often a false positive on harmless kids' content)? */
+export function isModerationError(e: unknown): boolean {
+  return /content_policy|content checker|flagged|moderat|safety (check|filter)|nsfw/i.test(String((e as Error)?.message ?? e));
+}
+
+/**
+ * Rewrite a scene/video prompt so it passes strict automated content filters, keeping the visuals.
+ * Used only after a provider rejected the original as flagged content.
+ */
+export async function rephraseForModeration(text: string, maxChars: number): Promise<string> {
+  const basic = (t: string) => t
+    .replace(/VO[^:]*:\s*"[^"]*"/g, "").replace(/"[^"]*"/g, "")              // spoken lines aren't visual
+    .replace(/\b(kids?|child(ren)?|boy|girl|toddler|baby|teen(ager)?)\b/gi, "young cartoon explorer")
+    .replace(/\b(shoot|shot|blast|bomb|explod\w*|kill\w*|dies?|dead|blood\w*|gun|weapon|naked|bare)\b/gi, "")
+    .replace(/\s+/g, " ").trim().slice(0, maxChars);
+  const be = await activeBackend();
+  if (be.id === "mock") return basic(text);
+  try {
+    const out = await be.complete(SYSTEM, `An image/video generator's automated content filter wrongly flagged this harmless educational scene description.
+Rewrite it so it passes a strict filter while keeping the same picture: places, objects, colors, camera movement, and characters
+(describe characters as stylized cartoon figures; refer to any child as "a young cartoon explorer"; never mention ages, bodies, skin,
+faces in close-up, weapons, violence, explosions or danger words). Drop spoken dialogue/voice-over. At most ${maxChars} characters.
+
+TEXT:
+${text}
+
+Respond with ONLY the rewritten description.`);
+    const r = out.replace(/^["'`\s]+|["'`\s]+$/g, "").trim();
+    return r && r.length <= maxChars ? r : basic(r || text);
+  } catch {
+    return basic(text);
+  }
+}

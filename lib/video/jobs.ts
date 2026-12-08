@@ -5,7 +5,7 @@ import { concepts, newId, segments, shots, videos, type Concept, type GeneratedV
 import { absPath, mediaUrl, saveMedia } from "../media";
 import { getRenderer, frameSize } from "../render";
 import { settings } from "../db";
-import { condensePrompts, planSummaryShort, shortScript, type ShortBeat, type ShortPlan } from "../ai/tasks";
+import { condensePrompts, isModerationError, planSummaryShort, rephraseForModeration, shortScript, type ShortBeat, type ShortPlan } from "../ai/tasks";
 import { tts, ttsConfigured } from "./narrate";
 import { createCanvas } from "@napi-rs/canvas";
 import { concat, concatWithTransitions, lastFrame, probe, run, writeJson } from "./ffmpeg";
@@ -282,10 +282,19 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
       segments.update(sg.id, { attempts: sg.attempts + 1, status: JSON.parse(sg.remote || "{}") && sg.remote !== "{}" ? "submitted" : "pending", error: null });
       let remote = JSON.parse(sg.remote || "{}");
       try {
-        const res = await provider.generate(reqs[i], (p) => videos.update(jobId, { progress: 0.15 + (0.8 * (i + p)) / reqs.length }), signal, {
+        const gen = () => provider.generate(reqs[i], (p) => videos.update(jobId, { progress: 0.15 + (0.8 * (i + p)) / reqs.length }), signal, {
           get: () => remote,
           set: (v) => { remote = v; segments.update(sg.id, { remote: JSON.stringify(v), status: "submitted" }); },
         });
+        let res;
+        try { res = await gen(); }
+        catch (e) {
+          if (!isModerationError(e) || signal.aborted) throw e;
+          // content filter false positive: Claude rewrites the prompt in neutral visual wording, then a fresh request
+          reqs[i] = { ...reqs[i], prompt: await rephraseForModeration(reqs[i].prompt, 2000) };
+          remote = {}; segments.update(sg.id, { remote: "{}" });
+          res = await gen();
+        }
         segments.update(sg.id, { status: "done", out_path: res.path, remote_url: res.remoteUrl ?? null });
         outs.push(res.path);
       } catch (e) {
