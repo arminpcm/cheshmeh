@@ -19,7 +19,8 @@ export const DEFAULT_POLISH_PROMPT =
   "(box-and-sphere figures become fully modeled, appealing characters with expressive faces and clothing; cones and cylinders become real trees, rigs, pipes, " +
   "machines, rock layers; flat planes become rich textured ground, water or terrain). Add realistic materials and textures, soft global illumination, " +
   "shadows, ambient occlusion, atmospheric depth and gentle depth of field. Stylized and family-friendly, not photoreal live action. " +
-  "Keep the exact same composition, camera, layout and colors. Keep any on-screen text labels short and legible.";
+  "Keep the exact same composition, camera, layout and colors. Keep any on-screen text labels short and legible. " +
+  "Grid lines, seams or tiles on the ground are rendering artifacts of the sketch: replace them with natural, continuous terrain.";
 
 export function polishConfigured() { return !!process.env.FAL_KEY; }
 

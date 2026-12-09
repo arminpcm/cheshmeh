@@ -1,5 +1,7 @@
 // Generation jobs: per-shot long segments, per-shot shorts, and stitching. Runs in-process (local app).
 import { copyFileSync, existsSync, renameSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { concepts, newId, segments, shots, videos, type Concept, type GeneratedVideo, type Shot, type VideoSegment as VideoSegmentT } from "../db";
 import { absPath, mediaUrl, saveMedia } from "../media";
@@ -8,7 +10,7 @@ import { settings } from "../db";
 import { condensePrompts, isModerationError, planSummaryShort, rephraseForModeration, shortScript, type ShortBeat, type ShortPlan } from "../ai/tasks";
 import { tts, ttsConfigured } from "./narrate";
 import { createCanvas } from "@napi-rs/canvas";
-import { concat, concatWithTransitions, lastFrame, probe, run, writeJson } from "./ffmpeg";
+import { concat, concatWithTransitions, FFPROBE, lastFrame, mixNarration, probe, run, writeJson } from "./ffmpeg";
 import { capText, safeModelId, safeName } from "../validate";
 import { fitPrompt, getProvider, KLING_SHOT_PROMPT_MAX, PermanentError, type ClipRequest, type FrameRef } from "./providers";
 import { polishConfigured, polishFrame } from "./stylize";
@@ -22,6 +24,7 @@ export interface GenOptions {
   captions?: boolean;
   shotIds?: string[];
   look?: string;                // render-style direction appended to every prompt
+  // (resolution: long videos default to 1080p from the UI; shorts default to 1080p)
   chain?: boolean;              // long: shots marked "continue" start from the previous shot's real last frame (default on)
   polish?: boolean;             // turn low-poly keyframes into finished 3D stills before video generation (default on)
   polishModel?: string;         // fal image-edit model id
@@ -122,6 +125,7 @@ function cleanOpts(o: GenOptions): GenOptions {
     look: capText(o.look, 4000), polishPrompt: capText(o.polishPrompt, 4000), voiceStyle: capText(o.voiceStyle, 1000),
     shotIds: Array.isArray(o.shotIds) ? o.shotIds.filter((x) => typeof x === "string").slice(0, 1000) : undefined,
     seconds: o.seconds ? Math.max(5, Math.min(120, Number(o.seconds) || 30)) : undefined,
+    resolution: ["720p", "1080p", "4k"].includes(String(o.resolution)) ? o.resolution : undefined,
     shortSeconds: o.shortSeconds ? Math.max(5, Math.min(120, Number(o.shortSeconds) || 25)) : undefined,
   };
 }
@@ -164,13 +168,20 @@ async function renderFrame(code: string, t: number, aspect: string, rel: string)
   return { url, path: absPath(rel) };
 }
 
+/** Spoken lines belong to the narration track, not the video model (which would invent a voice per clip). */
+export function visualOnly(narrative: string) {
+  return narrative.replace(/\bVO\b[^:"]{0,40}:\s*"[^"]*"/g, "").replace(/\s+/g, " ").trim();
+}
+export const AUDIO_DIRECTIVE = "Audio: soft natural ambient sound effects only. No speech, no dialogue, no narration, no singing, no music.";
+
 function basePrompt(c: Concept, s: Shot, look: string) {
   return [
-    s.narrative,
+    visualOnly(s.narrative),
     s.camera_notes ? `Camera: ${s.camera_notes}.` : "",
     c.style ? `Style: ${c.style.replace(/\blow[- ]?poly\b\s*/gi, "")}.` : "", // keyframes are low-poly; the video shouldn't be
     look,
     "One continuous shot, no scene cuts.",
+    AUDIO_DIRECTIVE,
   ].filter(Boolean).join(" ");
 }
 
@@ -270,6 +281,7 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
       prompt: n > 1 ? `${prompt} (part ${i + 1} of ${n})` : prompt,
       first: F(p.first) ?? { url: "", path: "" }, last: F(p.last), mids: p.mids.length ? p.mids.map((m) => F(m)!) : undefined,
       seconds: seconds / n, aspect, model: job.model, outPath: absPath(`${dir}/seg-${i}.mp4`), code: shot.compact_code, t0: p.t0, t1: p.t1, caption: captionText,
+      resolution: opts.resolution,
     }));
     if (!isLocal) {
       const params = JSON.parse(videos.get(jobId)?.generation_params || "{}");
@@ -340,11 +352,20 @@ async function runShotJob(jobId: string, opts: GenOptions, signal: AbortSignal) 
 export type TransitionStyle = "smart" | "crossfade" | "cut";
 const FADE = { continue: 0.15, dissolve: 0.6, cut: 0 } as const;
 
-export async function stitch(conceptId: string, style: TransitionStyle = "smart"): Promise<GeneratedVideo> {
+export interface StitchOptions { transitions?: TransitionStyle; narration?: boolean; ttsModel?: string; voice?: string; voiceStyle?: string; modelAudio?: "duck" | "mute" }
+
+/** The voice-over lines written in a shot's narrative (VO: "…"). */
+export function voiceLines(narrative: string): string {
+  return [...narrative.matchAll(/\bVO\b[^:"]{0,40}:\s*"([^"]*)"/g)].map((m) => m[1].trim()).filter(Boolean).join(" ");
+}
+
+export async function stitch(conceptId: string, styleOrOpts: TransitionStyle | StitchOptions = "smart"): Promise<GeneratedVideo> {
+  const o: StitchOptions = typeof styleOrOpts === "string" ? { transitions: styleOrOpts } : styleOrOpts;
+  const style = o.transitions ?? "smart";
   const concept = concepts.get(conceptId)!;
   const all = videos.byConcept(conceptId).filter((v) => v.type === "long_segment" && v.status === "done" && v.video_url);
   const list = shots.byConcept(conceptId);
-  const files: string[] = [], fades: number[] = [], missing: number[] = [];
+  const files: string[] = [], fades: number[] = [], missing: number[] = [], used: Shot[] = [];
   let gap = false;
   for (const s of list) {
     const v = all.find((x) => x.shot_id === s.id); // byConcept is newest first
@@ -354,16 +375,41 @@ export async function stitch(conceptId: string, style: TransitionStyle = "smart"
       const t = style === "cut" ? "cut" : style === "crossfade" ? "dissolve" : gap && s.transition === "continue" ? "dissolve" : s.transition;
       fades.push(FADE[t] ?? FADE.dissolve);
       files.push(p);
+      used.push(s);
       gap = false;
     } else { missing.push(s.ord + 1); gap = true; }
   }
-  const job = videos.create({ concept_id: conceptId, type: "long_stitched", provider: "ffmpeg", generation_params: JSON.stringify({ shots: list.length, missing, transitions: style }) });
+  const narrate = o.narration !== false && ttsConfigured();
+  const job = videos.create({ concept_id: conceptId, type: "long_stitched", provider: "ffmpeg", generation_params: JSON.stringify({ shots: list.length, missing, transitions: style, narration: narrate, modelAudio: o.modelAudio ?? "duck", voice: o.voice }) });
   if (!files.length) return videos.update(job.id, { status: "error", error: "No finished long segments to stitch yet." })!;
   videos.update(job.id, { status: "running", progress: 0.1 });
   try {
     const rel = `${concept.id}/videos/${job.id}/full.mp4`;
-    const [w, h] = concept.aspect === "9:16" ? [720, 1280] : [1280, 720];
-    await concatWithTransitions(files, fades, absPath(rel), w, h);
+    // output at the clips' own quality: 1080p clips → 1080p video
+    const tall = await new Promise<number>((res) => {
+      const p = spawnSync(FFPROBE(), ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0", files[0]]);
+      res(Number(String(p.stdout).trim()) || 720);
+    });
+    const hq = tall >= 1000;
+    const [w, h] = concept.aspect === "9:16" ? (hq ? [1080, 1920] : [720, 1280]) : (hq ? [1920, 1080] : [1280, 720]);
+    const raw = absPath(`${concept.id}/videos/${job.id}/joined.mp4`);
+    const { starts, durations } = await concatWithTransitions(files, fades, raw, w, h);
+    videos.update(job.id, { progress: 0.6 });
+    // narration: one consistent voice reads each shot's VO lines, starting just after the shot begins
+    const items: { file: string; start: number; window: number }[] = [];
+    if (narrate) {
+      for (let i = 0; i < used.length; i++) {
+        const text = voiceLines(used[i].narrative);
+        if (!text) continue;
+        const key = createHash("sha1").update([text, o.ttsModel, o.voice, o.voiceStyle].join("|")).digest("hex").slice(0, 12);
+        const relN = `${concept.id}/narration/${used[i].id}-${key}.wav`;
+        const cached = [".wav", ".mp3", ".ogg"].map((x) => absPath(relN.replace(/\.wav$/, x))).find((f) => existsSync(f));
+        const file = cached ?? await tts({ text, outRel: relN, model: o.ttsModel, voice: o.voice, style: o.voiceStyle });
+        items.push({ file, start: starts[i] + 0.4, window: durations[i] - 0.9 });
+        videos.update(job.id, { progress: 0.6 + (0.3 * (i + 1)) / used.length });
+      }
+    }
+    await mixNarration(raw, items, absPath(rel), o.modelAudio ?? "duck");
     return videos.update(job.id, {
       status: "done", progress: 1, video_url: mediaUrl(rel),
       error: missing.length ? `Stitched ${files.length}/${list.length} shots; missing shots: ${missing.join(", ")}` : null,
@@ -465,8 +511,8 @@ async function finalizeShort(base: string, plan: ShortPlan, opts: GenOptions, di
     const tempo = nd > room ? Math.min(1.25, nd / room) : 1; // speed up a long read slightly rather than cut it
     inputs.push("-i", narr);
     const vo = `[${idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,atempo=${tempo.toFixed(3)},adelay=300:all=1,apad,atrim=duration=${L.toFixed(3)}[vo]`;
-    if (info.hasAudio) af.push(`[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.25[bg]`, vo, `[bg][vo]amix=inputs=2:duration=first:normalize=0[aout]`);
-    else af.push(vo.replace("[vo]", "[aout]"));
+    if (info.hasAudio) af.push(`[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.18[bg]`, vo, `[bg][vo]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[aout]`);
+    else af.push(vo.replace("[vo]", "[vo0]"), `[vo0]loudnorm=I=-14:TP=-1.5:LRA=11[aout]`);
     aMap = ["-map", "[aout]"];
   }
   const graph = [...vf, ...af].join(";");
@@ -602,7 +648,8 @@ async function runSummaryShort(jobId: string, opts: GenOptions, signal: AbortSig
             else { const p = absPath(`${dir}/story-${k}-start.png`); await lastFrame(prevRaw!, p); first = { path: p, url: mediaUrl(`${dir}/story-${k}-start.png`) }; }
             // beat prompts were rewritten to fit by Claude above; character notes are appended only when there is room
             const tag = (plan as ShortPlan & { styleTag?: string }).styleTag ?? "";
-            const shotsArg = multi ? ch.map((b) => ({ prompt: `${fitPrompt(b.prompt, plan.cast, KLING_SHOT_PROMPT_MAX - tag.length - 1)} ${tag}`.trim(), duration: b.seconds })) : undefined;
+            const quiet = "Ambient sound only, no speech.";
+            const shotsArg = multi ? ch.map((b) => ({ prompt: `${fitPrompt(b.prompt, plan.cast, KLING_SHOT_PROMPT_MAX - tag.length - quiet.length - 2)} ${tag} ${quiet}`.trim(), duration: b.seconds })) : undefined;
             await provider.generate({
               prompt: fitPrompt(`${multi ? "" : ch[0].prompt + " "}${look} Vertical 9:16 framing. One continuous, smoothly connected sequence.`, plan.cast, 2000),
               first, shots: shotsArg, seconds: secs, aspect: "9:16", model: job.model, outPath: raw,

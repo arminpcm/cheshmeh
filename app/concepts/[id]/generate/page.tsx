@@ -30,6 +30,8 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   const [kfMode, setKfMode] = useState<"via-mid" | "first-last">("via-mid");
   const [captions, setCaptions] = useState(true);
   const [chain, setChain] = useState(true);
+  const [longRes, setLongRes] = useState("1080p");
+  const [modelAudio, setModelAudio] = useState<"duck" | "mute">("duck");
   const [stitchStyle, setStitchStyle] = useState<"smart" | "crossfade" | "cut">("smart");
   const [scope, setScope] = useState<"all" | "final" | "selected">("all");
   const [picked, setPicked] = useState<Set<string>>(new Set());
@@ -88,7 +90,7 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
   async function start(type: "long" | "short") {
     setBusy(true);
     await api("/api/settings", { method: "POST", json: { "video.provider": provider, "video.look": look, "video.polish": polish ? "1" : "0", "video.polishModel": polishModel, "video.polishPrompt": polishPrompt } });
-    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type, provider, model, shortSeconds, keyframeMode: kfMode, captions: type === "short" ? captions : false, shotIds: targetShots.map((s) => s.id), look, polish, polishModel, polishPrompt, chain } });
+    await api(`/api/concepts/${id}/generate`, { method: "POST", json: { type, provider, model, shortSeconds, keyframeMode: kfMode, captions: type === "short" ? captions : false, shotIds: targetShots.map((s) => s.id), look, polish, polishModel, polishPrompt, chain, resolution: longRes } });
     await load(); setBusy(false);
   }
   async function preview(shotId: string) {
@@ -109,7 +111,12 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
     if (!confirm(`Cancel all ${activeJobs} queued/running generations?`)) return;
     setBusy(true); await api(`/api/concepts/${id}/generate`, { method: "DELETE" }); await load(); setBusy(false);
   }
-  async function stitch() { setBusy(true); await api(`/api/concepts/${id}/stitch`, { method: "POST", json: { transitions: stitchStyle } }); await load(); setBusy(false); }
+  async function stitch() {
+    setBusy(true);
+    await api("/api/settings", { method: "POST", json: { "short.ttsModel": ttsModel, "short.voice": voice, "short.voiceStyle": voiceStyle } });
+    await api(`/api/concepts/${id}/stitch`, { method: "POST", json: { transitions: stitchStyle, narration, ttsModel, voice, voiceStyle, modelAudio } });
+    await load(); setBusy(false);
+  }
 
   const latest = (shotId: string, type: GeneratedVideo["type"]) => jobs.find((j) => j.shot_id === shotId && j.type === type);
   const stitched = jobs.filter((j) => j.type === "long_stitched");
@@ -219,6 +226,13 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
           {mode === "long" ? (
             <div className="space-y-2">
               <p className="text-xs text-ink-400">One {concept.aspect} segment per shot using its keyframes + narrative, then stitch them in order.</p>
+              {provider !== "local-animatic" && (
+                <div>
+                  <Label>Resolution</Label>
+                  <Tabs value={longRes} onChange={setLongRes} items={[{ id: "720p", label: "720p" }, { id: "1080p", label: "1080p" }]} />
+                  {model.startsWith("kling/v4") && <p className="mt-1 text-[11px] text-ink-400">≈ ${(targetShots.reduce((a, s) => a + s.duration_seconds, 0) * (longRes === "1080p" ? 0.235 : 0.157)).toFixed(0)} for {targetShots.length} shots at {longRes}.</p>}
+                </div>
+              )}
               <label className="flex items-start gap-2 text-xs text-ink-300">
                 <input type="checkbox" checked={chain} onChange={(e) => setChain(e.target.checked)} className="mt-0.5 accent-[#4cc9f0]" />
                 <span><b className="text-ink-100">Continuity</b>: shots marked &ldquo;continue&rdquo; start from the previous shot&apos;s real last frame, so the camera carries through the join ({shots.filter((s, i) => i > 0 && s.transition === "continue").length} of {Math.max(0, shots.length - 1)} joins). Those shots wait for the one before them.</span>
@@ -228,6 +242,24 @@ export default function GeneratePage({ params }: { params: Promise<{ id: string 
                 <Label>Transitions when stitching</Label>
                 <Tabs value={stitchStyle} onChange={setStitchStyle} items={[{ id: "smart", label: "Per shot" }, { id: "crossfade", label: "All dissolve" }, { id: "cut", label: "All cut" }]} />
                 <p className="mt-1 text-[11px] text-ink-400">{stitchStyle === "smart" ? "continue → seamless 0.15s blend · dissolve → 0.6s crossfade · cut → hard cut (video and audio)." : stitchStyle === "crossfade" ? "0.6s crossfade (video and audio) between every shot." : "Hard cuts everywhere."}</p>
+              </div>
+              <div className="rounded-md border border-ink-700 p-2.5">
+                <label className="flex items-center gap-2 text-xs text-ink-100"><input type="checkbox" checked={narration} onChange={(e) => setNarration(e.target.checked)} className="accent-[#4cc9f0]" /> Narration from each shot&apos;s VO lines{ttsInfo && !ttsInfo.configured && <span className="text-reel"> · needs FAL_KEY</span>}</label>
+                {narration && ttsInfo && (
+                  <div className="mt-2 grid grid-cols-2 gap-2">
+                    <Select value={ttsModel} onChange={(e) => { setTtsModel(e.target.value); const m = ttsInfo.models.find((x) => x.id === e.target.value); if (m && !m.voices.includes(voice)) setVoice(m.voices[0]); }} className="h-8 text-xs">
+                      {ttsInfo.models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                    </Select>
+                    <Select value={voice} onChange={(e) => setVoice(e.target.value)} className="h-8 text-xs">
+                      {(ttsInfo.models.find((m) => m.id === ttsModel)?.voices ?? []).map((v) => <option key={v} value={v}>{v}</option>)}
+                    </Select>
+                  </div>
+                )}
+                <div className="mt-2">
+                  <Label>Video model&apos;s own sound</Label>
+                  <Tabs value={modelAudio} onChange={setModelAudio} items={[{ id: "duck", label: "Keep quietly" }, { id: "mute", label: "Mute" }]} />
+                  <p className="mt-1 text-[11px] text-ink-400">Final mix is loudness-normalised for YouTube (-14 LUFS). Use Mute for clips made before this update (they contain the model&apos;s own voices).</p>
+                </div>
               </div>
               <Button variant="outline" className="w-full" disabled={busy || !segDone} onClick={stitch}>Stitch {segDone}/{shots.length} finished segments</Button>
             </div>

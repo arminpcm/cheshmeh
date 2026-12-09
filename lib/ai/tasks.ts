@@ -41,6 +41,9 @@ The video should feel like one flowing film, not a slideshow. For each shot set 
 - "dissolve": a soft crossfade to a new place or time.
 - "cut": a deliberate hard cut (rare; for surprise or comedic beats). Shot 1 is always "cut".
 When a shot will "continue", end the previous shot on a frame that naturally leads into it.
+Do NOT depict human children (video/image models' safety filters often reject them): use the recurring cartoon cast,
+animals or stylized adult characters instead, even if the concept mentions a kid.
+Write each spoken line as VO: "…" — narration is recorded separately, so the narrative itself should describe only what we see.
 Also write a "style_bible": SceneScript lines (see spec) fixing the palette (sky, ground, sun/amb) and every recurring
 character/prop with exact colors, e.g. "guide char c=#ef476f c2=#ffcda8 c3=#3d2b1f". Shots will copy these lines verbatim for consistency.
 

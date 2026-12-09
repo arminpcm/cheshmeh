@@ -110,7 +110,7 @@ export function buildDrawList(scene: ResolvedScene, w: number, h: number): { ite
     for (let i = 0; i < N; i++)
       for (let j = 0; j < N; j++) {
         const x0 = -size / 2 + i * step, z0 = -size / 2 + j * step;
-        const base = gc2 && (i + j) % 2 ? gc2 : gc.map((x) => x * (1 + (((i * 7 + j * 13) % 5) - 2) * 0.012)) as Vec3;
+        const base = gc2 && (i + j) % 2 ? gc2 : gc; // uniform: per-tile variation read as grid lines after 3D polish
         shadePoly([[x0, 0, z0 + step], [x0 + step, 0, z0 + step], [x0 + step, 0, z0], [x0, 0, z0]], base, 1, "ground", 0);
       }
   }

@@ -80,8 +80,8 @@ export async function concat(files: string[], out: string, w: number, h: number)
  * 0 → hard cut (one-frame blend), ~0.15 → seamless join for continuous shots, ~0.6 → soft dissolve.
  * Video uses xfade, audio uses acrossfade (silence for clips without audio). Output w×h @24fps.
  */
-export async function concatWithTransitions(files: string[], fades: number[], out: string, w: number, h: number) {
-  if (files.length === 1) return concat(files, out, w, h);
+export async function concatWithTransitions(files: string[], fades: number[], out: string, w: number, h: number): Promise<{ starts: number[]; durations: number[] }> {
+  if (files.length === 1) { await concat(files, out, w, h); const d = (await probe(files[0])).duration; return { starts: [0], durations: [d] }; }
   mkdirSync(path.dirname(out), { recursive: true });
   const info = await Promise.all(files.map(probe));
   const withAudio = info.some((x) => x.hasAudio);
@@ -98,8 +98,10 @@ export async function concatWithTransitions(files: string[], fades: number[], ou
       : `anullsrc=r=48000:cl=stereo,atrim=duration=${d},aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
   });
   let vPrev = "[v0]", aPrev = "[a0]", running = dur[0];
+  const starts = [0];
   for (let i = 1; i < files.length; i++) {
     const offset = Math.max(0, running - F[i]);
+    starts.push(offset);
     const vOut = i === files.length - 1 ? "[outv]" : `[vx${i}]`;
     parts.push(`${vPrev}[v${i}]xfade=transition=fade:duration=${F[i].toFixed(3)}:offset=${offset.toFixed(3)}${vOut}`);
     vPrev = vOut;
@@ -112,6 +114,38 @@ export async function concatWithTransitions(files: string[], fades: number[], ou
   }
   const maps = withAudio ? ["-map", "[outv]", "-map", "[outa]", "-c:a", "aac", "-b:a", "192k"] : ["-map", "[outv]"];
   await run([...inputs, "-filter_complex", parts.join(";"), ...maps, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-movflags", "+faststart", out]);
+  return { starts, durations: dur };
+}
+
+/**
+ * Lay a narration track over a finished video: each clip is placed at its start time (sped up ≤1.2× only if it
+ * would overrun its window), the video's own audio is kept quietly underneath ("duck") or removed ("mute"), and
+ * the result is loudness-normalised to YouTube's target (-14 LUFS, -1.5 dBTP). Video stream is copied untouched.
+ */
+export async function mixNarration(video: string, items: { file: string; start: number; window: number }[], out: string, modelAudio: "duck" | "mute" = "duck") {
+  const info = await probe(video);
+  const L = info.duration;
+  const inputs = ["-i", video];
+  const f: string[] = [];
+  const labels: string[] = [];
+  for (let k = 0; k < items.length; k++) {
+    const it = items[k];
+    const nd = (await probe(it.file)).duration || 0;
+    const room = Math.max(1, it.window);
+    const tempo = nd > room ? Math.min(1.2, nd / room) : 1;
+    inputs.push("-i", it.file);
+    f.push(`[${k + 1}:a]aformat=sample_rates=48000:channel_layouts=stereo,atempo=${tempo.toFixed(3)},adelay=${Math.round(it.start * 1000)}:all=1[n${k}]`);
+    labels.push(`[n${k}]`);
+  }
+  const loud = "loudnorm=I=-14:TP=-1.5:LRA=11";
+  if (labels.length) {
+    f.push(`${labels.join("")}amix=inputs=${labels.length}:normalize=0:dropout_transition=0,apad,atrim=duration=${L.toFixed(3)}[nar]`);
+    if (info.hasAudio && modelAudio === "duck") {
+      f.push(`[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.18[bg]`, `[bg][nar]amix=inputs=2:duration=first:normalize=0,${loud}[aout]`);
+    } else f.push(`[nar]${loud}[aout]`);
+  } else if (info.hasAudio && modelAudio === "duck") f.push(`[0:a]${loud}[aout]`);
+  else { await run(["-i", video, "-c", "copy", "-an", out]); return; }
+  await run([...inputs, "-filter_complex", f.join(";"), "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-t", L.toFixed(3), "-movflags", "+faststart", out]);
 }
 
 /** Save the last frame of a video as PNG (used to chain continuous clips). */
